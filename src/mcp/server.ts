@@ -1,7 +1,9 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import * as z from 'zod';
+import { MCP_SAVINGS_DIR } from '../config.ts';
 import { fileToolGuidance } from '../guidance.ts';
+import { pruneSavings, recordSaving } from '../mcp-savings.ts';
 import { VERSION } from '../proxy.ts';
 import { edit } from './edit.ts';
 import { normalizePatterns, search } from './search.ts';
@@ -14,7 +16,8 @@ const SEARCH_DESCRIPTION = `Read files, list files and search content in one too
 - contentRegex: JavaScript regex; returns matching lines with their line numbers, unrelated lines are folded as "…a-b" with a hint of the next symbol. Use context for surrounding lines.
 - summary: true returns an outline (functions, classes, methods with line ranges) instead of content.
 - mode: "paths" lists files, "count" counts matches; the default is content for files and regex, paths for globs.
-- Re-reading unchanged content returns a short "[unchanged]" stub: do not re-read to verify edits.`;
+- Re-reading unchanged content returns a short "[unchanged]" stub: do not re-read to verify edits.
+- Binary files (images, PDFs) are not served: the client's native read tool handles them where it is available.`;
 
 const EDIT_DESCRIPTION = `Create and modify files (replaces Edit, Write and MultiEdit). Batch edits in edits[]: applied in order, atomic per file.
 - old_string + new_string: replace an exact, unique snippet (add context lines if it is not unique, or replace_all: true).
@@ -26,8 +29,9 @@ const EDIT_DESCRIPTION = `Create and modify files (replaces Edit, Write and Mult
 // Server-level guidance (MCP `instructions`), surfaced by clients that support it (Claude Code does, OpenCode 2.2 does not).
 const INSTRUCTIONS = fileToolGuidance('Search', 'Edit');
 
-export async function runMcpServer(cwd: string = process.cwd()): Promise<void> {
+export async function runMcpServer(cwd: string = process.cwd(), savingsDir: string = MCP_SAVINGS_DIR): Promise<void> {
   const session = new Session();
+  pruneSavings(savingsDir);
   const server = new McpServer({ name: 'toonarrow', version: VERSION }, { instructions: INSTRUCTIONS });
 
   server.registerTool(
@@ -47,7 +51,9 @@ export async function runMcpServer(cwd: string = process.cwd()): Promise<void> {
     },
     async (args) => {
       const patterns = normalizePatterns(args.patterns);
-      const text = await search({ ...args, patterns }, session, cwd);
+      const savings = { chars: 0 };
+      const text = await search({ ...args, patterns }, session, cwd, savings);
+      recordSaving(savingsDir, text, savings.chars);
       return { content: [{ type: 'text', text }], isError: text.startsWith('error:') };
     },
   );

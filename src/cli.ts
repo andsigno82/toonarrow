@@ -2,7 +2,8 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CAPTURE_DIR, CONFIG_PATH, LEDGER_DIR, LOG_DIR, RUNTIME_PATH, SESSIONS_DIR, initConfig, loadConfig, setCompressConfig } from './config.ts';
+import { CAPTURE_DIR, CONFIG_PATH, LEDGER_DIR, LOG_DIR, MCP_SAVINGS_DIR, RUNTIME_PATH, SESSIONS_DIR, initConfig, loadConfig, setCompressConfig } from './config.ts';
+import { McpSavingsIndex } from './mcp-savings.ts';
 import type { Config } from './config.ts';
 import { Ledger, dayStamp } from './ledger.ts';
 import { clientLabel, grouped, isInference } from './report.ts';
@@ -23,6 +24,7 @@ function serve(): void {
     ledger: new Ledger(LEDGER_DIR),
     captureDir: CAPTURE_DIR,
     memo: new SessionMemoStore(SESSIONS_DIR),
+    mcpSavings: new McpSavingsIndex(MCP_SAVINGS_DIR),
     log: (m) => console.error(`[toonarrow] ${m}`),
   });
   server.listen(config.port, config.host, () => {
@@ -69,7 +71,7 @@ async function stats(args: string[]): Promise<void> {
       cacheWrite: fmt(r.cacheWrite),
       output: fmt(r.output),
       cacheHit: prompt ? `${((100 * r.cacheRead) / prompt).toFixed(1)}%` : '-',
-      saved: fmt(r.savedSkills + r.savedBash + r.savedTools),
+      saved: fmt(r.savedSkills + r.savedBash + r.savedTools + r.savedMcp),
     };
   });
   if (!table.length) console.log(`no requests in the last ${days} day(s)`);

@@ -33,6 +33,8 @@ export const CAPTURE_DIR = join(HOME_DIR, 'capture');
 export const SESSIONS_DIR = join(HOME_DIR, 'sessions');
 export const LOG_DIR = join(HOME_DIR, 'logs');
 export const RUNTIME_PATH = join(HOME_DIR, 'runtime.json');
+/** Search savings recorded by the MCP server and read by the proxy (src/mcp-savings.ts). */
+export const MCP_SAVINGS_DIR = join(HOME_DIR, 'mcp-savings');
 
 export const DEFAULT_CONFIG: Config = {
   host: '127.0.0.1',

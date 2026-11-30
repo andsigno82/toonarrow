@@ -2,6 +2,7 @@ import { appendFile, mkdir, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { RewriteStats } from './compress/request.ts';
 import type { SkillStats } from './compress/skills.ts';
+import type { McpSavings } from './mcp-savings.ts';
 import type { Usage } from './usage.ts';
 import type { Wire } from './wire.ts';
 
@@ -26,6 +27,8 @@ export interface LedgerEntry {
   usage?: Usage;
   compression?: RewriteStats;
   skills?: SkillStats;
+  /** Characters the MCP Search results in this request kept out of the context (src/mcp-savings.ts); not a rewrite. */
+  mcp?: McpSavings;
   /** Client hung up before the upstream stream ended. */
   clientClosedEarly?: boolean;
   error?: string;

@@ -66,6 +66,8 @@ client (Claude Code / Codex / OpenCode / Kora)
 | `src/ledger.ts`, `src/report.ts` | JSONL usage ledger; aggregation shared by `toonarrow stats` and the dashboard |
 | `src/dashboard.ts` | local dashboard page served at `/_toonarrow/` |
 | `src/launch.ts`, `src/codex-config.ts` | client launchers, shims, the Claude Code `PreToolUse` hook; the `developer_instructions` a Codex run would use (TOML string reader) |
+| `src/shell-read.ts` | Bash commands that only read files (`cat`, `head`, `sed -n` ranges, `grep`/`rg`, `find -name`, alone or chained) and the Search calls that serve them, for the hook |
+| `src/mcp-savings.ts` | Search savings: recorded by the MCP server under the hash of each result, looked up by the proxy in every request that carries it |
 | `src/platform/` | what differs per OS: background service, `toonarrow` wrapper, shim scripts, shell rc block, opening a URL, executable lookup; macOS in `darwin.ts` (launchd), Linux in `linux.ts` (`systemd --user`), other systems not supported yet |
 | `src/mcp/*` | MCP stdio server with `Search` and `Edit` (multi-file reads, folded grep, tree-sitter outlines, read-gate) |
 | `src/cli.ts` | `serve`, `status`, `stats`, `dashboard`, `skills`, `estimate`, `install`/`uninstall`, `env`, `mcp`, `hook`, launchers |
@@ -120,6 +122,11 @@ Session identity, in order: `x-claude-code-session-id`, Claude Code `metadata.us
 - Saved tokens are estimated per request: characters removed by toonarrow times the request's own token density
   (billed prompt tokens divided by the bytes actually sent). They are tokens that would otherwise have been sent in
   that request.
+- MCP Search results are never rewritten. The MCP server compares each result with a complete read (the content
+  an `[unchanged]` stub or an outline stands for, the `grep -n` lines folded matches replace; never negative) and
+  appends the difference under the hash of the result text to `~/.toonarrow/mcp-savings/`. The proxy counts every
+  Search result in a request against those records, at the same token density, as `mcp` in the ledger (HTTP wires;
+  not over the Responses WebSocket).
 - An error event inside a 2xx stream (for example a gateway 429 relayed as an SSE event) is recorded as
   `stream error: ...` and counted as a failed request.
 - Only inference requests (Anthropic Messages, Responses, Chat Completions) enter totals, sessions, models and
@@ -138,7 +145,12 @@ and puts that directory first in PATH through a marked block in `~/.zshrc`. A sh
 **Launchers** (`toonarrow <client>`), all without touching the client's global configuration:
 
 - Claude Code: `ANTHROPIC_BASE_URL`, `--mcp-config` (Search/Edit), `--settings` (`PreToolUse` hook that redirects
-  native file tools while `TOONARROW_TOOLGATE=1`), `--append-system-prompt-file` (short-answer rule).
+  native file tools while `TOONARROW_TOOLGATE=1`; files the MCP tools only serve as text or not at all — images,
+  PDFs, other binaries — keep native Read), `--append-system-prompt-file` (file-tool rule, short-answer rule).
+  The hook also denies Bash commands made only of file reads Search reproduces (`src/shell-read.ts`) and names the
+  equivalent Search calls; anything else runs, and so do reads of files Search skips (binary, over 2 MB without a
+  range) and `cmd | cat`. Claude Code's auto mode tells the agent to read files with `cat`/`sed -n`/`grep`; in
+  measured sessions 93% of file reads went through Bash, so the appended rule overrides that advice.
 - Codex: `-c` overrides for `openai_base_url` and `developer_instructions`; `mcp_servers.toonarrow` only with
   `--toonarrow-tools` (Codex code mode defers MCP tools: they are on the `tools` object and in `ALL_TOOLS` but not
   described to the model, so the launcher then also tells it to call `tools.mcp__toonarrow__Search`/`Edit`).
@@ -160,7 +172,7 @@ and puts that directory first in PATH through a marked block in `~/.zshrc`. A sh
 - Kora CLI: `KORA_LLM_PROXY=<proxy>`; Kora rewrites every remote provider base URL to `/_via/`. Kora Desktop has an
   opt-in setting instead (an app started from Finder sees no shell environment).
 
-The short-answer rule can be left out with `--toonarrow-no-brief`.
+The short-answer rule can be left out with `--toonarrow-no-brief` (Claude Code keeps the file-tool rule).
 
 ## Provider quirks
 
@@ -181,5 +193,6 @@ The short-answer rule can be left out with `--toonarrow-no-brief`.
 ## Local data
 
 `~/.toonarrow/`: `config.json`, `usage/` (ledger), `sessions/` (per-session memo of compression decisions: one
-private JSONL file per session, deleted after 14 days without use, capped at 32 MB each), `capture/` (only with
+private JSONL file per session, deleted after 14 days without use, capped at 32 MB each), `mcp-savings/` (Search
+savings by result hash, one file per day, kept 14 days), `capture/` (only with
 `capture` on), `logs/`, `bin/` (shims), `runtime.json`. Nothing leaves the machine except the proxied requests themselves: no account, no telemetry.

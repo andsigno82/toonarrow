@@ -10,6 +10,7 @@ import { rewrote } from './compress/request.ts';
 import type { SessionMemoStore } from './session-memo.ts';
 import { DASHBOARD_HTML } from './dashboard.ts';
 import { type ProxyErrorKind, proxyError } from './errors.ts';
+import { type McpSavingsIndex, countMcpSavings } from './mcp-savings.ts';
 import { rewriteRequest } from './rewrite.ts';
 import { summarize } from './report.ts';
 import { createCollector } from './usage.ts';
@@ -26,6 +27,8 @@ export interface ProxyOptions {
   captureDir?: string;
   /** Per-session memo of compression decisions; without it every request follows the current rules. */
   memo?: SessionMemoStore;
+  /** Savings recorded by the MCP Search tool; without it Search results are not counted. */
+  mcpSavings?: McpSavingsIndex;
   log?: (msg: string) => void;
 }
 
@@ -135,6 +138,13 @@ export function createProxyServer(opts: ProxyOptions): http.Server {
     // Blocks already sent in this session keep the bytes they had then, whatever the rules and config are now.
     const memo = json && meta.sessionKey ? opts.memo?.for(meta.sessionKey) : undefined;
     const { compression, skills, changed } = json ? rewriteRequest(json, wire, opts.config.compress, keepSkills, memo) : { changed: false };
+    // Accounting only: Search results are never rewritten, the MCP server recorded what each one saved.
+    let mcp: LedgerEntry['mcp'];
+    try {
+      mcp = json && opts.mcpSavings ? countMcpSavings(json, wire, opts.mcpSavings) : undefined;
+    } catch (e) {
+      log(`mcp savings lookup failed: ${e}`);
+    }
     // Only re-serialize when something changed; the body is then sent uncompressed.
     const body = changed ? Buffer.from(JSON.stringify(json)) : original;
     if (body !== original) delete headers['content-encoding'];
@@ -155,6 +165,7 @@ export function createProxyServer(opts: ProxyOptions): http.Server {
       ...meta,
       ...(rewrote(compression) ? { compression } : {}),
       ...(skills && (skills.skillsHidden > 0 || skills.skillsCharsSaved > 0) ? { skills } : {}),
+      ...(mcp ? { mcp } : {}),
     };
     let recorded = false;
     const record = (patch: Partial<LedgerEntry>): void => {
