@@ -53,12 +53,15 @@ sessions before routing any traffic through it.
   rest are listed by name, still loading on demand; `toonarrow skills --write` ranks them from your local history.
 - **Replaces file tools.** An MCP server with `Search` (several files per call, folded grep results, tree-sitter
   outlines) and `Edit` (atomic batched edits with a read-gate): on by default with `toonarrow claude`, opt-in with
-  `--toonarrow-tools` for OpenCode and Codex.
+  `--toonarrow-tools` for OpenCode and Codex. On Claude Code, Bash commands that only read files (`cat`, `head`,
+  `sed -n` ranges, `grep`/`rg`, `find -name`) are redirected to `Search` too, with the equivalent call: Claude
+  Code's auto mode otherwise sends most file reads through the shell.
 - **Keeps answers short.** A short-answer rule appended to the main agent's instructions (on Codex, after your own
   `developer_instructions`, never instead of them).
 - **Keeps OpenAI's incremental turns.** Codex, OpenCode and Kora talk to the OpenAI Responses API over a WebSocket
   that sends only the new items of each turn; toonarrow relays it and rewrites each turn like an HTTP request.
-- **Shows what it saved.** A local dashboard and `toonarrow stats`, in tokens, per day, session, model and client;
+- **Shows what it saved.** A local dashboard and `toonarrow stats`, in tokens, per day, session, model and client,
+  including what `Search` kept out of the context against a complete read (`[unchanged]` stubs, outlines);
   `toonarrow estimate` replays your local history offline.
 
 ### What each client gets
@@ -132,7 +135,7 @@ toonarrow skills --write      # keep descriptions only for the skills you use
 Run a client explicitly through toonarrow, with options:
 
 ```bash
-toonarrow claude [args]                  # Search/Edit tools, native file tools redirected
+toonarrow claude [args]                  # Search/Edit tools, native file tools and Bash file reads redirected
 toonarrow opencode --toonarrow-tools     # also swap OpenCode's native file tools
 toonarrow codex --toonarrow-tools        # also offer Search/Edit to Codex
 toonarrow codex --toonarrow-no-brief     # without the short-answer rule
