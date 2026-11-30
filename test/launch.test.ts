@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chmodSync } from 'node:fs';
 import { codexDeveloperInstructions, tomlDeveloperInstructions } from '../src/codex-config.ts';
-import { codexApiKeyAuth, codexGuidanceOverrides, codexProviderOverrides, codexResumeProvider, opencodeConfig, opencodeOpenaiAuth, preToolUseHook, resolveClientBin, shimScript, splitLauncherFlags, withShimPathBlock } from '../src/launch.ts';
+import { claudeInstructions, codexApiKeyAuth, codexGuidanceOverrides, codexProviderOverrides, codexResumeProvider, opencodeConfig, opencodeOpenaiAuth, preToolUseHook, resolveClientBin, shimScript, splitLauncherFlags, withShimPathBlock } from '../src/launch.ts';
 
 test('shim PATH block in the shell rc is idempotent and removable', () => {
   const rc = 'export FOO=1\nalias ll="ls -l"\n';
@@ -156,6 +156,44 @@ test('hook denies native file tools and names the replacement', async () => {
   assert.match(write.hookSpecificOutput.permissionDecisionReason, /mcp__toonarrow__Edit/);
   assert.equal(await preToolUseHook(JSON.stringify({ tool_name: 'Bash' }), env), '');
   assert.equal(await preToolUseHook('not json', env), '');
+});
+
+test('hook denies Bash commands that only read files and names the Search call', async () => {
+  const env = { TOONARROW_TOOLGATE: '1' };
+  const bash = (command: string, extra = {}) => preToolUseHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: '/repo', ...extra }), env);
+  const denied = JSON.parse(await bash("sed -n '10,40p' src/a.ts"));
+  assert.equal(denied.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(denied.hookSpecificOutput.permissionDecisionReason, /mcp__toonarrow__Search \{"patterns":\["src\/a.ts#10-40"\],"path":"\/repo"\}/);
+  assert.equal(await bash('npm test'), '');
+  assert.equal(await bash('cat a.ts | cat'), '', 'the escape hatch runs');
+  const dir = mkdtempSync(join(tmpdir(), 'toonarrow-hook-'));
+  writeFileSync(join(dir, 'big.log'), Buffer.alloc(2 * 1024 * 1024 + 1, 'a'));
+  writeFileSync(join(dir, 'blob'), Buffer.from([0, 1, 2]));
+  assert.equal(await bash('grep -n ERROR big.log', { cwd: dir }), '', 'a file over the Search limit stays with Bash');
+  assert.notEqual(await bash('sed -n 1,9p big.log', { cwd: dir }), '', 'a range of it goes to Search');
+  assert.equal(await bash('cat blob', { cwd: dir }), '', 'binary files stay with Bash');
+  assert.equal(await preToolUseHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'cat a.ts' } }), {}), '', 'inert outside toonarrow sessions');
+});
+
+test('Claude Code instructions carry the file-tool rule with or without the short-answer rule', () => {
+  assert.match(claudeInstructions(true), /^Response length[\s\S]*mcp__toonarrow__Search[\s\S]*auto mode/);
+  assert.doesNotMatch(claudeInstructions(false), /Response length/);
+  assert.match(claudeInstructions(false), /sed -n/);
+});
+
+test('hook leaves files Search cannot serve to native Read, the only tool that renders them', async () => {
+  const env = { TOONARROW_TOOLGATE: '1' };
+  const dir = mkdtempSync(join(tmpdir(), 'toonarrow-hook-'));
+  writeFileSync(join(dir, 'blob'), Buffer.from([0, 1, 2]));
+  writeFileSync(join(dir, 'notes.txt'), 'hello\n');
+  const read = (file_path: string) => preToolUseHook(JSON.stringify({ tool_name: 'Read', tool_input: { file_path } }), env);
+  assert.equal(await read(join(dir, 'brief-1.png')), '', 'image extension passes even before the file exists');
+  assert.equal(await read(join(dir, 'SCAN.PDF')), '', 'PDF passes, extension case aside');
+  assert.equal(await read(join(dir, 'blob')), '', 'binary content passes without an extension');
+  const denied = JSON.parse((await read(join(dir, 'notes.txt')))!);
+  assert.equal(denied.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(denied.hookSpecificOutput.permissionDecisionReason, /still go through native Read/);
+  assert.equal(JSON.parse((await read(join(dir, 'missing.txt')))!).hookSpecificOutput.permissionDecision, 'deny', 'unreadable files keep the redirect');
 });
 
 test('codex config: developer_instructions read from every TOML string form, tables and profiles', () => {

@@ -74,7 +74,7 @@ export function splitChain(command: string): string[] {
  * `source`/`.` of an environment script, variable assignments. `nvm use` prints one line, which the rules tolerate.
  * A failing step stops an `&&` chain with a short error that no rule matches.
  */
-function isSetupStep(step: string): boolean {
+export function isSetupStep(step: string): boolean {
   if (isCompound(step)) return false;
   const tokens = step.split(/\s+/);
   const [prog, first] = tokens;
@@ -105,7 +105,7 @@ export function splitPipe(step: string): string[] {
 }
 
 /** Attached output redirections (`2>&1`, `>f`, `&>f`) are dropped when deciding which command produced the output. */
-const stripRedirections = (step: string): string => step.replace(/(^|\s)(?:\d?>>?|&>)\S+/g, '$1').trim();
+export const stripRedirections = (step: string): string => step.replace(/(^|\s)(?:\d?>>?|&>)\S+/g, '$1').trim();
 
 /**
  * Options of a line filter that only select, limit or reorder whole lines. `flags` are bare short options, `valued`
@@ -153,7 +153,7 @@ const LINE_FILTERS: Record<string, FilterSpec> = {
 };
 
 /** A pipeline segment after the producer that passes some of its lines through unchanged, possibly reordered. */
-function isLineFilter(step: string): boolean {
+export function isLineFilter(step: string): boolean {
   // `|&` pipes stderr too; a quoted operand stays one token.
   const tokens = stripRedirections(step.replace(/^&\s*/, '')).match(/'[^']*'|"(?:\\.|[^"\\])*"|\S+/g) ?? [];
   const prog = (tokens[0] ?? '').split('/').pop() ?? '';

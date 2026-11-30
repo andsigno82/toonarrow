@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { HOME_DIR, loadConfig } from './config.ts';
 import { codexDeveloperInstructions } from './codex-config.ts';
 import { BRIEF_GUIDANCE, fileToolGuidance } from './guidance.ts';
+import { MAX_FILE_BYTES, isBinary, splitRange } from './mcp/files.ts';
 import { currentPlatform } from './platform/index.ts';
+import { type SearchCall, shellRead } from './shell-read.ts';
 
 // Sibling of this module: cli.ts when run from source, cli.js in the npm build.
 const CLI_PATH = fileURLToPath(new URL(`./cli${extname(fileURLToPath(import.meta.url))}`, import.meta.url));
@@ -18,25 +20,89 @@ export const TOOLGATE_ENV = 'TOONARROW_TOOLGATE';
 
 const READ_TOOLS = new Set(['Read', 'Grep', 'Glob']);
 
-/** Claude Code PreToolUse hook: denies native file tools when the session was started by `toonarrow claude`. */
+/** Extensions native Read renders but Search cannot serve (images; PDFs can sniff as text yet are served as raw bytes). */
+const RENDERED_EXTENSIONS = new Set(['.avif', '.bmp', '.gif', '.heic', '.heif', '.ico', '.jpeg', '.jpg', '.pdf', '.png', '.tif', '.tiff', '.webp']);
+
+/**
+ * True for a file Search would skip (binary) or only serve as raw bytes (images, PDFs): the hook leaves it to
+ * native Read, the only tool that renders it. An unreadable path keeps the deny: Search reports the failure.
+ */
+function searchCannotServe(filePath: string): boolean {
+  if (RENDERED_EXTENSIONS.has(extname(filePath).toLowerCase())) return true;
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, 'r');
+    const head = Buffer.alloc(8000);
+    return isBinary(head.subarray(0, readSync(fd, head, 0, head.length, 0)));
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
+ * True when a Search call would skip a named file the shell reads fine: binary, or over Search's size limit without a
+ * line range. Globs and directories are not checked (Search reports what it skips there).
+ */
+function searchSkips(search: SearchCall): boolean {
+  if (search.path && /[$~]/.test(search.path)) return false;
+  return search.patterns.some((p) => {
+    const { path, range } = splitRange(p);
+    if (/[*?[$~]/.test(path)) return false;
+    const abs = resolve(search.path ?? '.', path);
+    try {
+      const st = statSync(abs);
+      return st.isFile() && ((!range && st.size > MAX_FILE_BYTES) || searchCannotServe(abs));
+    } catch {
+      return false;
+    }
+  });
+}
+
+const deny = (reason: string): string => JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
+
+/**
+ * Claude Code PreToolUse hook, active when the session was started by `toonarrow claude`: denies native file tools,
+ * and Bash commands that only read files (src/shell-read.ts), naming the Search call that serves the same read.
+ */
 export async function preToolUseHook(input: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
   if (env[TOOLGATE_ENV] !== '1') return '';
   let tool = '';
+  let filePath = '';
+  let command = '';
+  let cwd: string | undefined;
   try {
-    tool = JSON.parse(input).tool_name ?? '';
+    const event = JSON.parse(input);
+    tool = event.tool_name ?? '';
+    filePath = event.tool_input?.file_path ?? '';
+    command = typeof event.tool_input?.command === 'string' ? event.tool_input.command : '';
+    cwd = typeof event.cwd === 'string' ? event.cwd : undefined;
   } catch {
     return '';
   }
+  if (tool === 'Bash') {
+    const read = command ? shellRead(command, cwd) : undefined;
+    if (!read || read.searches.some(searchSkips)) return '';
+    const calls = read.searches.map((s) => `mcp__toonarrow__Search ${JSON.stringify(s)}`).join('; ');
+    return deny(
+      `toonarrow: file reads go through mcp__toonarrow__Search in this session, not through Bash (${[...new Set(read.kinds)].join(', ')}). Equivalent ${read.searches.length > 1 ? 'calls, which can run in parallel' : 'call'}: ${calls}. Bash stays available for building, testing, git and other commands.`,
+    );
+  }
   if (!GATED_TOOLS.includes(tool)) return '';
+  if (tool === 'Read' && filePath && searchCannotServe(filePath)) return '';
   const replacement = READ_TOOLS.has(tool) ? 'mcp__toonarrow__Search' : 'mcp__toonarrow__Edit';
-  return JSON.stringify({
-    hookSpecificOutput: {
-      hookEventName: 'PreToolUse',
-      permissionDecision: 'deny',
-      permissionDecisionReason: `toonarrow: ${tool} is disabled in this session, use ${replacement} instead (Bash stays available for running commands).`,
-    },
-  });
+  return deny(
+    `toonarrow: ${tool} is disabled in this session, use ${replacement} instead (Bash stays available for running commands).${tool === 'Read' ? ' Images, PDFs and other binaries still go through native Read.' : ''}`,
+  );
 }
+
+/**
+ * Claude Code's own prompt may tell the agent to read files with cat, sed -n or grep through Bash (auto mode does);
+ * this note, appended to the system prompt after it, settles the conflict for toonarrow sessions.
+ */
+const CLAUDE_TOOLS_NOTE =
+  'This holds in every permission mode, auto mode included: it replaces any general advice to read or search files with cat, head, sed -n, grep or find through Bash. Read-only Bash commands of that kind are denied by a hook that names the equivalent Search call.';
 
 /** Client shims written by `toonarrow install`; the directory goes first in PATH (Fermat-style `claude` shim). */
 export const SHIM_DIR = join(HOME_DIR, 'bin');
@@ -183,6 +249,10 @@ export function splitLauncherFlags(argv: string[]): { tools: boolean; brief: boo
   };
 }
 
+/** Text appended to Claude Code's system prompt: the file-tool rule always, the short-answer rule unless turned off. */
+export const claudeInstructions = (brief: boolean): string =>
+  [...(brief ? [BRIEF_GUIDANCE] : []), fileToolGuidance('mcp__toonarrow__Search', 'mcp__toonarrow__Edit', CLAUDE_TOOLS_NOTE)].join('\n\n');
+
 export async function launchClaude(argv: string[]): Promise<number> {
   const { brief, args } = splitLauncherFlags(argv);
   const config = loadConfig();
@@ -192,7 +262,7 @@ export async function launchClaude(argv: string[]): Promise<number> {
   const settingsPath = join(HOME_DIR, 'claude-settings.json');
   writeFileSync(mcpPath, JSON.stringify({ mcpServers: { toonarrow: { command: process.execPath, args: [...NODE_ARGS, 'mcp'] } } }, null, 2));
   const hookCommand = [process.execPath, ...NODE_ARGS, 'hook', 'pretooluse'].map((a) => `'${a}'`).join(' ');
-  writeFileSync(settingsPath, JSON.stringify({ hooks: { PreToolUse: [{ matcher: GATED_TOOLS.join('|'), hooks: [{ type: 'command', command: hookCommand }] }] } }, null, 2));
+  writeFileSync(settingsPath, JSON.stringify({ hooks: { PreToolUse: [{ matcher: [...GATED_TOOLS, 'Bash'].join('|'), hooks: [{ type: 'command', command: hookCommand }] }] } }, null, 2));
 
   const env = cleanEnv();
   env[TOOLGATE_ENV] = '1';
@@ -201,12 +271,9 @@ export async function launchClaude(argv: string[]): Promise<number> {
     delete env.ANTHROPIC_BASE_URL;
     console.error(`toonarrow: proxy not running on ${base} (start it with "toonarrow serve" or "toonarrow install"); continuing with tools only`);
   }
-  const extra = ['--mcp-config', mcpPath, '--settings', settingsPath];
-  if (brief) {
-    const briefPath = join(HOME_DIR, 'claude-instructions.md');
-    writeFileSync(briefPath, BRIEF_GUIDANCE + '\n');
-    extra.push('--append-system-prompt-file', briefPath);
-  }
+  const instructionsPath = join(HOME_DIR, 'claude-instructions.md');
+  writeFileSync(instructionsPath, claudeInstructions(brief) + '\n');
+  const extra = ['--mcp-config', mcpPath, '--settings', settingsPath, '--append-system-prompt-file', instructionsPath];
   return run(env.TOONARROW_CLAUDE_BIN ?? resolveClientBin('claude'), [...extra, ...args], env);
 }
 
