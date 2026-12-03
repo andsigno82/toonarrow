@@ -1,6 +1,6 @@
 {
   "name": "toonarrow",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "The open-source, multi-CLI alternative to Fermat's Last Token: a local context-compression proxy for Claude Code, Codex, OpenCode, Gemini CLI and Kora",
   "license": "Apache-2.0",
   "author": "Andrea <andsigno82@gmail.com>",
