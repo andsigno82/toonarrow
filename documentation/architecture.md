@@ -65,12 +65,14 @@ client (Claude Code / Codex / OpenCode / Kora)
 | `src/estimate.ts` | `toonarrow estimate`: local history of each client rebuilt as its request bodies and passed to the proxy's rewrites, offline |
 | `src/ledger.ts`, `src/report.ts` | JSONL usage ledger; aggregation shared by `toonarrow stats` and the dashboard |
 | `src/dashboard.ts` | local dashboard page served at `/_toonarrow/` |
-| `src/launch.ts`, `src/codex-config.ts` | client launchers, shims, the Claude Code `PreToolUse` hook; the `developer_instructions` a Codex run would use (TOML string reader) |
-| `src/shell-read.ts` | Bash commands that only read files (`cat`, `head`, `sed -n` ranges, `grep`/`rg`, `find -name`, alone or chained) and the Search calls that serve them, for the hook |
+| `src/launch.ts`, `src/codex-config.ts` | client launchers, shims, the Claude Code and Codex `PreToolUse` hooks, the OpenCode shell rewrite; the `developer_instructions` a Codex run would use (TOML string reader) |
+| `src/opencode-plugin/` | OpenCode 2.x plugin loaded by `toonarrow opencode --toonarrow-tools`: passes each `shell` call and the agent's permission rules to `toonarrow hook opencode`, replaces the command when told to |
+| `src/shell-read.ts` | shell commands that only read files (`cat`, `head`, `sed -n` ranges, `grep`/`rg`, `find -name`, alone or chained), the Search calls that serve them and the `toonarrow search` command the hooks substitute |
+| `src/session-share.ts` | Session state (files seen for Edit's read-gate, views returned for `[unchanged]` stubs) shared by the MCP server and `toonarrow search` of one agent session: append-only log keyed by a pid (Claude Code's, or the `toonarrow codex`/`opencode` launcher's) |
 | `src/mcp-savings.ts` | Search savings: recorded by the MCP server under the hash of each result, looked up by the proxy in every request that carries it |
 | `src/platform/` | what differs per OS: background service, `toonarrow` wrapper, shim scripts, shell rc block, opening a URL, executable lookup; macOS in `darwin.ts` (launchd), Linux in `linux.ts` (`systemd --user`), other systems not supported yet |
-| `src/mcp/*` | MCP stdio server with `Search` and `Edit` (multi-file reads, folded grep, tree-sitter outlines, read-gate) |
-| `src/cli.ts` | `serve`, `status`, `stats`, `dashboard`, `skills`, `estimate`, `install`/`uninstall`, `env`, `mcp`, `hook`, launchers |
+| `src/mcp/*` | MCP stdio server with `Search` and `Edit` (multi-file reads, folded grep, tree-sitter outlines, `#symbol` addressing, read-gate, post-edit syntax check); `cli-search.ts`: `toonarrow search`, the same Search from the command line |
+| `src/cli.ts` | `serve`, `status`, `stats`, `dashboard`, `skills`, `estimate`, `install`/`uninstall`, `env`, `mcp`, `search`, `hook`, launchers |
 
 ## Proxy routes
 
@@ -78,7 +80,7 @@ client (Claude Code / Codex / OpenCode / Kora)
 |---|---|
 | `/<upstream>/<path>` | forward to a named upstream from `config.upstreams` |
 | `/_via/<scheme>/<host>/<path>` | forward to the target in the path; a target pointing back at toonarrow is refused |
-| `/_toonarrow/health` | `{ ok, version, pid, features }`; clients require `features` to contain `via` before using `/_via/` |
+| `/_toonarrow/health` | `{ ok, version, pid, features, off }`; clients require `features` to contain `via` before using `/_via/`, and treat `off: true` as a proxy that is down |
 | `/_toonarrow/`, `/_toonarrow/api/summary?days=N` | dashboard page and its data |
 
 Errors produced by toonarrow itself carry `x-toonarrow-error`: `route` means nothing was forwarded (safe to resend
@@ -132,24 +134,118 @@ Session identity, in order: `x-claude-code-session-id`, Claude Code `metadata.us
 - Only inference requests (Anthropic Messages, Responses, Chat Completions) enter totals, sessions, models and
   clients. Model lists, health probes and other paths are only counted, as "not inference".
 
+## Search output budget
+
+Claude Code 2.1.335 (read in the binary, then measured headless with `-p --model haiku`):
+
+- an MCP result whose text blocks hold over 50000 characters and no image is saved under
+  `~/.claude/projects/<project>/<session>/tool-results/` and the model gets only the path; with Read removed it can
+  reach that file only through Bash (rewritten to Search outside the cwd: a permission prompt);
+- before that, the result is kept as it is while its estimate, text characters / 4 plus 1600 tokens per image block,
+  is at most half of `MAX_MCP_OUTPUT_TOKENS` (12500 of 25000). Past it the result is counted for real (token-count
+  API) and, over the limit, cut: with images it ends with `[OUTPUT TRUNCATED - exceeded 25000 token limit]` (8
+  images of 2000x2000 px: all kept, plus that notice; 7: no check at all, about 4950 real tokens each). Beyond 100000
+  characters of text plus 6400 per image (code, not measured), images are left out and saved to a file;
+- Claude Code fits every MCP image to about 500 KB and 2000 px before sending it (noise PNGs of 100 KB arrived as
+  they were; of 1 MB, 2.9 MB and 3.5 MB as JPEGs of 320-500 KB; 2000x2000 px PNGs at 1932x1932) and adds an
+  `[Image: source: <saved file>, ...]` text block after each one;
+- Bash output over `bashOutputMaxChars` (30000) is saved to a file the same way.
+
+So one Search call carries at most 45000 characters of text over MCP (`MCP_OUTPUT_BUDGET`) and one `toonarrow
+search` run 28000 (`CLI_OUTPUT_BUDGET`, all its calls and separators; each later call keeps 300 characters of its
+own); an image block costs 6400 characters of the MCP budget (`IMAGE_BUDGET_CHARS`, Claude Code's 1600 tokens), so
+the estimate stays at most 11250 tokens plus the lines Claude Code adds. Constants in `src/mcp/search.ts`.
+
+- Files are added whole while they fit. The first one that does not is cut at a line boundary and ends with
+  `[lines A-B not shown: output budget; read "path#A-B"]`; the files after it follow as
+  `[+N files not read: output budget; read them in another call]` and one pattern per line. Regex results are cut
+  the same way per file (`search "path#A-B" again`: a regex search honors a range) and the files with matches after
+  it are counted and listed; an outline is cut at a symbol (`read "path#A-B" with summary: true`: an outline with a
+  range lists the symbols that start in it); glob listings end with `[+N paths not listed: output budget; ...]`.
+  The room for those closing lines is reserved before each file is added, so they always fit.
+- An image that does not fit becomes `<path>: image not shown: output budget; read it alone with Search(...)`
+  (alone it always fits); the following files are still tried. `MAX_IMAGE_BASE64` stays 5 MB: Claude Code accepted
+  every size up to it and re-encodes anyway.
+- Only what is shown is recorded: a cut file is returned only for the lines shown, so a later read of the rest is
+  never stubbed and a re-read of the part shown is. A cut file counts as read for Edit, as a range read does: the
+  read-gate is per file and content hash, `old_string` must still match text on disk, and refusing it would send the
+  model back to the same cut read. Files listed as not read, and images not shown, are not marked seen.
+- The output depends only on the call, the files and the session state: same input, same files, same bytes.
+
+## Symbols, syntax check and stale edits
+
+Three additions to `Search` and `Edit` (src/mcp/*), each a pure function of the call, the files and the session state.
+
+- **`path#Class.method` (Serena's `find_symbol` name path + body).** A `#` suffix that is not `A-B`/`A` and is a dotted
+  identifier names an outline symbol: its name path is the tree-sitter `name` field (C/C++ `declarator`, Rust impl
+  `type`, Go type spec) joined to its enclosing class-like symbol with dots. Exact name path first, else every symbol
+  whose path ends with `.name` (`get` finds `Store.get`). One symbol reads as the range read of its lines: header
+  `path#name (lines A-B of N, size):`, same session key `abs#A-B@hash` (so a later `path#A-B` read is a stub and vice
+  versa), same read-gate, same budget cut. Several names list the candidates with their `path#A-B`; none lists the
+  top-level symbols; neither marks the file seen. With `summary: true` the outline is limited to the symbol, with
+  `contentRegex` the search. Several symbols of one file can be read in one call (each is its own target).
+  Splitting: a range suffix always wins (unchanged); a symbol suffix is used only when the whole string is not an
+  existing file and the part before `#` is one, so `notes#draft` keeps reading as a file; a glob with a symbol suffix
+  that matches nothing answers that `#symbol` needs one file path. `Edit` with `file_path: "x.ts#name"` scopes
+  `old_string` to the symbol's lines, resolved against the text as the earlier edits of the call left it (errors:
+  `symbol_not_found`, `ambiguous_symbol`, `no_outline`); an edit without `old_string` keeps the literal path.
+- **Syntax check after Edit (Aider's tree-sitter lint).** For a language the outline supports, the file is parsed
+  before and after the edit; ERROR nodes (outermost only) and MISSING nodes are keyed by message and the trimmed text
+  of their line, and the errors whose key is not among the old ones (as a multiset) are appended to that file's
+  result: line, message and the line before and after, at most 5. The edit stays applied. Only edited files are parsed.
+- **`stale` with content.** When the file changed on disk since it was read, the error carries the current lines
+  the edit was aimed at: its `#A-B`/`#symbol` scope, else where `old_string` (or the first of its distinctive lines
+  still there) is now with 5 lines of context, else the whole file when it has at most 60 lines; never more than 60.
+  They are read through `Search("path#A-B")` with the call's MCP budget, so numbering, stubs and session records are
+  exactly a Search of those lines. That marks the file seen with its current hash, as every range read does: the
+  read-gate stays per file and content hash, unchanged, and the retry passes it because `old_string` must still
+  match the text on disk. Nothing locatable in a longer file: the plain "read it again" error, nothing recorded.
+
 ## Client integration
 
 **Shims (default).** `toonarrow install` writes `claude`, `codex`, `opencode` and `kora` shims to `~/.toonarrow/bin`
 and puts that directory first in PATH through a marked block in `~/.zshrc`. A shim:
 
-- checks `/_toonarrow/health`; when the proxy is off it runs the real client unchanged;
+- checks `/_toonarrow/health`; when the proxy is down or toonarrow is off it runs the real client unchanged;
 - otherwise applies the client's launcher (below);
 - resolves the real binary after its own directory and removes that directory from the child's PATH, so wrappers in
   the chain (terminal integrations, other proxies' shims) can never re-enter it.
 
-**Launchers** (`toonarrow <client>`), all without touching the client's global configuration:
+**Launchers** (`toonarrow <client>`), all without touching the client's global configuration. When the proxy is down
+or toonarrow is off, each one prints one stderr line and runs the client through the shim passthrough: the arguments
+typed (minus the `--toonarrow-*` flags), the user's environment, no flag, variable or config added. The one
+exception is resuming a Codex session recorded under toonarrow 0.1.x's custom provider (below).
 
-- Claude Code: `ANTHROPIC_BASE_URL`, `--mcp-config` (Search/Edit), `--settings` (`PreToolUse` hook that redirects
-  native file tools while `TOONARROW_TOOLGATE=1`; files the MCP tools only serve as text or not at all — images,
-  PDFs, other binaries — keep native Read), `--append-system-prompt-file` (file-tool rule, short-answer rule).
-  The hook also denies Bash commands made only of file reads Search reproduces (`src/shell-read.ts`) and names the
-  equivalent Search calls; anything else runs, and so do reads of files Search skips (binary, over 2 MB without a
-  range) and `cmd | cat`. Claude Code's auto mode tells the agent to read files with `cat`/`sed -n`/`grep`; in
+- Claude Code: `ANTHROPIC_BASE_URL`, `--disallowedTools Read Grep Glob Edit Write NotebookEdit` (no MultiEdit: 2.1.335 warns about unknown tools) (removes the
+  native file tools from the main agent and every subagent, verified on Claude Code 2.1.335; placed before another
+  option so the list never absorbs the user's prompt), `--mcp-config` (Search/Edit, with `alwaysLoad: true` so they
+  are never deferred behind ToolSearch), `--settings` (`PreToolUse` hook on Bash and, as a backstop, on the same
+  native tools while `TOONARROW_TOOLGATE=1`: it only fires if a user `--disallowedTools` in the arguments replaced
+  toonarrow's list; for Read it leaves images, PDFs and other binaries alone;
+  `SubagentStart` hook that, under the same variable, adds the file-tool rule to every subagent's context as
+  `additionalContext`, since subagents do not get the appended system prompt), `--append-system-prompt-file`
+  (file-tool rule, short-answer rule). Both settings live only in the files the launcher passes: nothing is written
+  to `~/.claude`, and a passthrough (proxy down or off) gets neither the flags nor `TOONARROW_TOOLGATE`. Both hooks
+  return nothing while toonarrow is off, and their command is a no-op once the cli file is gone (toonarrow
+  uninstalled mid-session).
+  The hook also rewrites Bash commands made only of file reads Search reproduces (`src/shell-read.ts`) into
+  `toonarrow search '<calls>'` (`updatedInput`, the RTK pattern), so the model gets Search's output in the same turn;
+  the transcript keeps the model's own command. `permissionDecision: allow` only when every file the calls reach
+  (globs expanded, symlinks and `..` resolved) is inside the hook's `cwd`; otherwise the rewritten command goes
+  through the normal permission check. It is one plain command: Claude Code 2.1.335 flags a `[ -f cli ] || { …; }`
+  guard as obfuscation, and a missing cli file already fails at once in node. The rewritten command is not a read,
+  so a second pass leaves it alone. Commands the shell would expand first (`$`, backticks, `~`), or a hook without
+  `CLAUDE_PID`, are denied with the equivalent Search calls instead. Anything else runs, and so do reads of files
+  Search skips (binary, over 2 MB without a range) and `cmd | cat`.
+  `toonarrow search --session <pid>` shares the session of the MCP server (`mcp --claude-session`) through
+  `~/.toonarrow/mcp-sessions/claude-<pid>.jsonl` (`src/session-share.ts`): a file read through Bash counts as read
+  for Edit and later reads of the same view answer `[unchanged]`. The key is the Claude Code pid (the MCP server's
+  parent; `CLAUDE_PID` in hooks, subagents included), not the session id, which the MCP server keeps from its start
+  across `/clear` and `/resume`. The log is append-only (parallel Bash calls lose no event); a log whose MCP server
+  is gone starts over, logs untouched for 2 days are pruned. Its output stays within the CLI budget (Search output
+  budget, below); should it still exceed Claude Code's inline limit (30000 characters), its views are not recorded as
+  returned. Its savings are recorded like the MCP server's, under the text
+  with trailing whitespace trimmed as Claude Code returns it, and the proxy looks them up in Bash results too. Claude Code's auto mode tells the agent to read files with `cat`/`sed -n`/`grep`; in
   measured sessions 93% of file reads went through Bash, so the appended rule overrides that advice.
 - Codex: `-c` overrides for `openai_base_url` and `developer_instructions`; `mcp_servers.toonarrow` only with
   `--toonarrow-tools` (Codex code mode defers MCP tools: they are on the `tools` object and in `ALL_TOOLS` but not
@@ -166,13 +262,57 @@ and puts that directory first in PATH through a marked block in `~/.zshrc`. A sh
   and resumes them with that provider, straight to `chatgpt.com/backend-api/codex` when the proxy is down. The base
   URL follows the sign-in: `/chatgpt` for ChatGPT, `/openai/v1` when `auth_mode` in `$CODEX_HOME/auth.json` is
   `apikey` (only that field is read; credentials in the OS keyring count as ChatGPT).
+  With `--toonarrow-tools` shell calls made only of file reads run as `toonarrow search` too (the RTK pattern, `rtk
+  hook codex`), through a `PreToolUse` hook passed for the run only: `-c hooks.PreToolUse=[…]` (matcher `^Bash$`,
+  Codex's hook name for `exec_command`/`shell` and their code-mode nested calls) and `-c hooks.state={…}` with its
+  `trusted_hash` under the session-flags key `/<session-flags>/config.toml:pre_tool_use:0:0`. Codex 0.172 runs a
+  configured hook only once trusted and reads `hooks.state` from the user and session-flags layers; the hash is
+  sha256 of the normalized handler identity as JSON with sorted keys (`event_name`, `matcher`, `hooks: [{type,
+  command, timeout, async}]`; Codex's `hook_hash`/`version_for_toml`). So nothing is written to `~/.codex`, no other
+  hook gets trusted (`--dangerously-bypass-hook-trust` would also run the untrusted hooks of any project), and the
+  user's own hooks keep running alongside. Codex applies `updatedInput` only with `permissionDecision: allow`, then
+  still runs its own approval and sandbox checks on the new command; the model's history keeps its own command.
+  Rewritten: reads Search reproduces, all inside the call's `cwd` (the `workdir` it runs in), no shell expansion, no
+  file Search skips. Left as typed: everything else, and every command while a `.rules` file of `$CODEX_HOME/rules`
+  or of a `.codex/rules` directory from the `cwd` up holds a `prompt` or `forbidden` decision (the rules would judge
+  `toonarrow search` instead of the read). The MCP server (`mcp --session <launcher pid>`) and the rewritten command
+  share the session log under the launcher's pid, which lives as long as Codex; Codex starts MCP servers with a
+  filtered environment that drops `TOONARROW_HOME`, so the server gets it in `mcp_servers.toonarrow.env`. Under
+  Codex's sandbox (`read-only`, `workspace-write`) the rewritten command cannot write `~/.toonarrow`: what the MCP
+  server recorded still answers `[unchanged]` in shell reads, but shell reads are not recorded for Edit or later
+  stubs, and their savings are not counted. Verified on codex-cli 0.172.0 with a scripted Responses API server.
 - OpenCode 2.x: `opencode --standalone` with `OPENCODE_CONFIG_CONTENT` (provider base URLs, instructions file;
   `--toonarrow-tools` swaps native file tools for the MCP ones). The shared background service never sees the
   client's environment, hence the private server.
+  With `--toonarrow-tools` the config also loads `src/opencode-plugin` (a `plugins` entry: concatenated with the
+  user's own plugins, nothing written to their config). Its `tool.execute.before` hook sends each `shell` call, with
+  the agent's merged permission rules and the session's, to `toonarrow hook opencode`, and replaces `input.command`
+  with the `toonarrow search` command it gets back (the RTK pattern; on any failure the command runs as typed).
+  OpenCode 2.4.2 evaluates `shell` permissions on the command after that hook, on the raw text of each command
+  (quotes and redirections kept), so a blind rewrite would escape a `cat *` deny rule. The rewrite therefore needs
+  `allow` from those rules for the original command (whole, per chain step, per pipeline stage, with and without
+  redirections) and for the new one, and every file inside the session's directory (no `external_directory` check
+  is skipped): the verdict cannot change. Background commands are left alone. The MCP server (`mcp --session`) and
+  the plugin share the session log under the launcher's pid; there is no sandbox, so the sharing works both ways.
+  Verified on OpenCode 2.4.2 with a scripted Chat Completions server, the plugin from source and compiled.
 - Kora CLI: `KORA_LLM_PROXY=<proxy>`; Kora rewrites every remote provider base URL to `/_via/`. Kora Desktop has an
   opt-in setting instead (an app started from Finder sees no shell environment).
 
 The short-answer rule can be left out with `--toonarrow-no-brief` (Claude Code keeps the file-tool rule).
+
+**Off (`toonarrow off` / `toonarrow on`).** Fermat-style vanilla mode, stored as the file `~/.toonarrow/off`
+(`isOff()` in `src/config.ts`, one stat per check). While it exists:
+
+- shims and launchers start new sessions without toonarrow (they check the file, and `/_toonarrow/health` reports
+  `off: true` for a proxy run under the same home);
+- the proxy keeps listening for sessions already open and relays each request and response unchanged: client headers
+  as sent (no identity encoding), no rewrite, memo, capture or ledger entry; over the Responses WebSocket each
+  `response.create` is relayed as received and its turn not recorded. The state is read per request;
+- the Claude Code hooks allow native tools again, and the Codex hook and OpenCode plugin run shell reads as typed;
+  the MCP Search/Edit tools keep working.
+
+Turning it off or on in the middle of a session changes the bytes of blocks already sent (compressed before, raw
+after, or the other way round), so the provider's cached prefix breaks once at the switch.
 
 ## Provider quirks
 
@@ -194,5 +334,6 @@ The short-answer rule can be left out with `--toonarrow-no-brief` (Claude Code k
 
 `~/.toonarrow/`: `config.json`, `usage/` (ledger), `sessions/` (per-session memo of compression decisions: one
 private JSONL file per session, deleted after 14 days without use, capped at 32 MB each), `mcp-savings/` (Search
-savings by result hash, one file per day, kept 14 days), `capture/` (only with
+savings by result hash, one file per day, kept 14 days), `mcp-sessions/` (session state shared by the MCP server and
+`toonarrow search`, keyed by the Claude Code or launcher pid, kept 2 days), `capture/` (only with
 `capture` on), `logs/`, `bin/` (shims), `runtime.json`. Nothing leaves the machine except the proxied requests themselves: no account, no telemetry.

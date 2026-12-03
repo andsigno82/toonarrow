@@ -2,13 +2,13 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CAPTURE_DIR, CONFIG_PATH, LEDGER_DIR, LOG_DIR, MCP_SAVINGS_DIR, RUNTIME_PATH, SESSIONS_DIR, initConfig, loadConfig, setCompressConfig } from './config.ts';
+import { CAPTURE_DIR, CONFIG_PATH, HOME_DIR, LEDGER_DIR, LOG_DIR, MCP_SAVINGS_DIR, OFF_FILE, RUNTIME_PATH, SESSIONS_DIR, initConfig, isOff, loadConfig, setCompressConfig } from './config.ts';
 import { McpSavingsIndex } from './mcp-savings.ts';
 import type { Config } from './config.ts';
 import { Ledger, dayStamp } from './ledger.ts';
 import { clientLabel, grouped, isInference } from './report.ts';
 import type { LedgerEntry } from './ledger.ts';
-import { SHIM_CLIENTS, SHIM_DIR, launchClaude, launchCodex, launchKora, launchOpencode, launchShim, preToolUseHook } from './launch.ts';
+import { SHIM_CLIENTS, SHIM_DIR, codexPreToolUseHook, launchClaude, launchCodex, launchKora, launchOpencode, launchShim, opencodeShellRewrite, preToolUseHook, subagentStartHook } from './launch.ts';
 import { currentPlatform } from './platform/index.ts';
 import { VERSION, createProxyServer } from './proxy.ts';
 import { SessionMemoStore } from './session-memo.ts';
@@ -25,6 +25,7 @@ function serve(): void {
     captureDir: CAPTURE_DIR,
     memo: new SessionMemoStore(SESSIONS_DIR),
     mcpSavings: new McpSavingsIndex(MCP_SAVINGS_DIR),
+    isOff: () => isOff(),
     log: (m) => console.error(`[toonarrow] ${m}`),
   });
   server.listen(config.port, config.host, () => {
@@ -41,6 +42,7 @@ function serve(): void {
 
 async function status(): Promise<void> {
   const config = loadConfig();
+  console.log(`state: ${isOff() ? `off (${join(HOME_DIR, OFF_FILE)}; "toonarrow on" turns it back on)` : 'on'}`);
   try {
     const res = await fetch(`${baseUrl(config)}/_toonarrow/health`, { signal: AbortSignal.timeout(2000) });
     console.log(`running: ${baseUrl(config)} ${JSON.stringify(await res.json())}`);
@@ -156,7 +158,8 @@ function env(client: string | undefined): void {
 const USAGE = `toonarrow ${VERSION}
 usage:
   toonarrow serve                         run the proxy in the foreground
-  toonarrow status                        health check of the running proxy
+  toonarrow status                        on/off state and health check of the running proxy
+  toonarrow off | on                      off: new sessions start without toonarrow and the proxy relays open ones unchanged; on: undo
   toonarrow stats [--days N] [--by day|model|session|upstream|client]
   toonarrow dashboard                     open the local dashboard (served by the running proxy at /_toonarrow/)
   toonarrow install | uninstall           background service (launchd on macOS, systemd --user on Linux), ~/.local/bin/toonarrow wrapper, client shims (claude, codex, opencode, kora)
@@ -164,12 +167,26 @@ usage:
   toonarrow skills [--min N] [--write]    rank skills by use (OpenCode, Claude Code, Kora); --write keeps descriptions only for those
   toonarrow estimate [--days N]           what toonarrow would save on your local Claude Code, Codex, OpenCode and Kora history (default 30 days)
   toonarrow mcp                           MCP stdio server with the Search and Edit tools
+  toonarrow search [--session PID] JSON   run Search calls (a call or a list) as the MCP tool does; what the client hooks run for shell file reads
   toonarrow claude [args]                 run Claude Code through toonarrow (proxy, MCP tools, native file tools gated)
-  toonarrow codex [--toonarrow-tools] [args] run Codex through toonarrow (proxy, short-answer rule; --toonarrow-tools adds the Search/Edit MCP tools)
-  toonarrow opencode [--toonarrow-tools] [args] run OpenCode through toonarrow (private server + proxy; --toonarrow-tools swaps native file tools for toonarrow_Search/toonarrow_Edit)
+  toonarrow codex [--toonarrow-tools] [args] run Codex through toonarrow (proxy, short-answer rule; --toonarrow-tools adds the Search/Edit MCP tools and runs shell file reads as Search)
+  toonarrow opencode [--toonarrow-tools] [args] run OpenCode through toonarrow (private server + proxy; --toonarrow-tools swaps native file tools for toonarrow_Search/toonarrow_Edit and runs shell file reads as Search)
   toonarrow kora [args]                   run the Kora CLI through toonarrow (KORA_LLM_PROXY)
                                      claude/codex/opencode add a short-answers rule to the system prompt; --toonarrow-no-brief leaves it out
   toonarrow config                        print config path and effective config`;
+
+/** `toonarrow off`: new sessions start without toonarrow, open ones pass through the proxy unchanged; `on` undoes it. */
+function setOff(off: boolean): void {
+  const path = join(HOME_DIR, OFF_FILE);
+  if (off) {
+    mkdirSync(HOME_DIR, { recursive: true });
+    writeFileSync(path, '');
+    console.log('toonarrow is off: new sessions start without it, open sessions pass through the proxy unchanged ("toonarrow on" to undo)');
+  } else {
+    rmSync(path, { force: true });
+    console.log('toonarrow is on: new sessions start through it');
+  }
+}
 
 async function main(argv: string[]): Promise<void> {
   const major = Number(process.versions.node.split('.')[0]);
@@ -180,6 +197,10 @@ async function main(argv: string[]): Promise<void> {
       return serve();
     case 'status':
       return status();
+    case 'off':
+      return setOff(true);
+    case 'on':
+      return setOff(false);
     case 'stats':
       return stats(args);
     case 'dashboard': {
@@ -208,14 +229,37 @@ async function main(argv: string[]): Promise<void> {
     }
     case 'skills':
       return skills(args);
-    case 'mcp':
-      // Loaded lazily: the proxy daemon never needs the MCP SDK or tree-sitter.
-      return (await import('./mcp/server.ts')).runMcpServer();
+    case 'mcp': {
+      // Loaded lazily: the proxy daemon never needs the MCP SDK or tree-sitter. --claude-session: the server of a
+      // `toonarrow claude` session shares its state with the `toonarrow search` runs of its Claude Code process (the
+      // parent, src/session-share.ts); --session KEY: the same under the pid of a `toonarrow codex`/`opencode` launcher.
+      const { runMcpServer } = await import('./mcp/server.ts');
+      const { SESSION_SHARE_DIR, serverSessionStore } = await import('./session-share.ts');
+      const key = args[0] === '--claude-session' ? String(process.ppid) : args[0] === '--session' && /^\d+$/.test(args[1] ?? '') ? args[1]! : undefined;
+      const store = key ? serverSessionStore(SESSION_SHARE_DIR, key) : undefined;
+      return runMcpServer(process.cwd(), MCP_SAVINGS_DIR, store);
+    }
+    case 'search': {
+      // Loaded lazily like the MCP server; --session shares the state of the MCP server of that Claude Code process.
+      const { runSearchCli } = await import('./mcp/cli-search.ts');
+      const { SESSION_SHARE_DIR } = await import('./session-share.ts');
+      const { text, code } = await runSearchCli(args, { cwd: process.cwd(), shareDir: SESSION_SHARE_DIR, savingsDir: MCP_SAVINGS_DIR });
+      (code === 2 ? process.stderr : process.stdout).write(text + '\n');
+      process.exitCode = code;
+      return;
+    }
     case 'hook': {
-      if (args[0] !== 'pretooluse') throw new Error(`unknown hook: ${args[0]}`);
+      if (args[0] === 'opencode') {
+        // Called by the toonarrow OpenCode plugin with the shell call as one JSON argument: {"command"} or {}.
+        const command = await opencodeShellRewrite(JSON.parse(args[1] ?? '{}'));
+        process.stdout.write(JSON.stringify(command ? { command } : {}));
+        return;
+      }
+      if (args[0] !== 'pretooluse' && args[0] !== 'subagentstart' && args[0] !== 'codex') throw new Error(`unknown hook: ${args[0]}`);
       const chunks: Buffer[] = [];
       for await (const c of process.stdin) chunks.push(c as Buffer);
-      const out = await preToolUseHook(Buffer.concat(chunks).toString('utf8'));
+      const input = Buffer.concat(chunks).toString('utf8');
+      const out = args[0] === 'pretooluse' ? await preToolUseHook(input) : args[0] === 'codex' ? await codexPreToolUseHook(input, args[1] ?? '') : subagentStartHook();
       if (out) process.stdout.write(out);
       return;
     }

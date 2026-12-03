@@ -36,6 +36,8 @@ let ledgerDir: string;
 const received: Json[] = [];
 const serverEvents: string[] = [];
 let handshake: IncomingHttpHeaders = {};
+/** `toonarrow off` as the relay sees it, per `response.create`. */
+let off = false;
 
 before(async () => {
   const wss = new WebSocketServer({ noServer: true });
@@ -66,7 +68,7 @@ before(async () => {
     ...structuredClone(DEFAULT_CONFIG),
     upstreams: { fake: `http://127.0.0.1:${upPort}`, deny: `http://127.0.0.1:${upPort}/deny` },
   };
-  proxy = createProxyServer({ config, ledger: new Ledger(ledgerDir), memo: new SessionMemoStore(mkdtempSync(join(tmpdir(), 'toonarrow-ws-memo-'))) });
+  proxy = createProxyServer({ config, ledger: new Ledger(ledgerDir), memo: new SessionMemoStore(mkdtempSync(join(tmpdir(), 'toonarrow-ws-memo-'))), isOff: () => off });
   proxyPort = await listen(proxy);
 });
 
@@ -137,6 +139,20 @@ test('websocket: compresses a tool output whose call came from the server, relay
   assert.equal(entries[2]!.compression?.bashBlocks, 1);
   assert.ok(entries[2]!.sentBytes! < entries[2]!.requestBytes);
   assert.equal(entries[0]!.compression, undefined);
+});
+
+test('websocket with toonarrow off: turns are relayed unchanged and not recorded', async () => {
+  const recorded = (await new Ledger(ledgerDir).read(1)).filter((e) => e.transport === 'websocket').length;
+  const from = received.length;
+  off = true;
+  try {
+    await conversation('/fake/responses', [firstTurn, outputTurn()]);
+  } finally {
+    off = false;
+  }
+  assert.deepEqual(received.slice(from), [firstTurn, outputTurn()], 'the tool output reaches the upstream uncompressed');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal((await new Ledger(ledgerDir).read(1)).filter((e) => e.transport === 'websocket').length, recorded);
 });
 
 const upgradeStatus = (path: string): Promise<{ status: number; kind: string | undefined }> =>

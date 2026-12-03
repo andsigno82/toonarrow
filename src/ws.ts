@@ -25,6 +25,8 @@ export interface SocketContext {
   memo?: SessionMemoStore;
   keepSkills: ReadonlySet<string>;
   capture(entry: Record<string, unknown>): Promise<void>;
+  /** Checked per `response.create`; while true the message is relayed unchanged and the turn is not recorded. */
+  isOff?: () => boolean;
   log(msg: string): void;
 }
 
@@ -117,7 +119,8 @@ export async function relayResponsesSocket(ctx: SocketContext, req: IncomingMess
 }
 
 interface Turn {
-  entry: LedgerEntry;
+  /** Absent for a turn sent while toonarrow was off: it keeps its place in the queue but is never recorded. */
+  entry?: LedgerEntry;
   started: number;
 }
 
@@ -127,6 +130,7 @@ function relay(ctx: SocketContext, req: IncomingMessage, client: WebSocket, up: 
   const turns: Turn[] = [];
 
   const finish = (turn: Turn, patch: Partial<LedgerEntry>): void => {
+    if (!turn.entry) return;
     Object.assign(turn.entry, patch, { durationMs: Math.round(performance.now() - turn.started) });
     ctx.ledger.append(turn.entry).catch((e) => ctx.log(`ledger write failed: ${e}`));
   };
@@ -135,6 +139,10 @@ function relay(ctx: SocketContext, req: IncomingMessage, client: WebSocket, up: 
     const raw = isBinary ? undefined : text(data);
     const json = raw === undefined ? undefined : parseJson(raw);
     if (!json || json.type !== 'response.create') return void up.send(data, { binary: isBinary });
+    if (ctx.isOff?.()) {
+      up.send(data, { binary: isBinary });
+      return void turns.push({ started: performance.now() });
+    }
 
     const meta = requestMeta(wire, req.headers, json);
     // Blocks already sent in this session keep the bytes they had then, whatever the rules and config are now.
@@ -185,7 +193,7 @@ function relay(ctx: SocketContext, req: IncomingMessage, client: WebSocket, up: 
     const error = streamErrorOf(wire, ev);
     finish(turn, {
       status: 200,
-      model: typeof r?.model === 'string' ? r.model : turn.entry.model,
+      model: typeof r?.model === 'string' ? r.model : turn.entry?.model,
       ...(r?.usage ? { usage: normalizeResponses(r.usage) } : {}),
       ...(error ? { error: `stream error: ${error}` } : {}),
     });

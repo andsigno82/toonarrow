@@ -1,11 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { searchCommand } from '../src/shell-read.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chmodSync } from 'node:fs';
 import { codexDeveloperInstructions, tomlDeveloperInstructions } from '../src/codex-config.ts';
-import { claudeInstructions, codexApiKeyAuth, codexGuidanceOverrides, codexProviderOverrides, codexResumeProvider, opencodeConfig, opencodeOpenaiAuth, preToolUseHook, resolveClientBin, shimScript, splitLauncherFlags, withShimPathBlock } from '../src/launch.ts';
+import { claudeInstructions, codexApiKeyAuth, codexGuidanceOverrides, codexProviderOverrides, codexResumeProvider, opencodeConfig, opencodeOpenaiAuth, preToolUseHook, resolveClientBin, shimScript, splitLauncherFlags, subagentStartHook, healthFeatures, runsVanilla, claudeLaunchArgs, GATED_TOOLS, withShimPathBlock } from '../src/launch.ts';
+
+// A toonarrow home without the off file: the hook tests never depend on the state of the real ~/.toonarrow.
+const onHome = mkdtempSync(join(tmpdir(), 'toonarrow-on-'));
 
 test('shim PATH block in the shell rc is idempotent and removable', () => {
   const rc = 'export FOO=1\nalias ll="ls -l"\n';
@@ -148,7 +153,7 @@ test('hook is inert unless the session was started by toonarrow', async () => {
 });
 
 test('hook denies native file tools and names the replacement', async () => {
-  const env = { TOONARROW_TOOLGATE: '1' };
+  const env = { TOONARROW_TOOLGATE: '1', TOONARROW_HOME: onHome };
   const read = JSON.parse(await preToolUseHook(JSON.stringify({ tool_name: 'Grep' }), env));
   assert.equal(read.hookSpecificOutput.permissionDecision, 'deny');
   assert.match(read.hookSpecificOutput.permissionDecisionReason, /mcp__toonarrow__Search/);
@@ -159,7 +164,7 @@ test('hook denies native file tools and names the replacement', async () => {
 });
 
 test('hook denies Bash commands that only read files and names the Search call', async () => {
-  const env = { TOONARROW_TOOLGATE: '1' };
+  const env = { TOONARROW_TOOLGATE: '1', TOONARROW_HOME: onHome };
   const bash = (command: string, extra = {}) => preToolUseHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: '/repo', ...extra }), env);
   const denied = JSON.parse(await bash("sed -n '10,40p' src/a.ts"));
   assert.equal(denied.hookSpecificOutput.permissionDecision, 'deny');
@@ -175,14 +180,118 @@ test('hook denies Bash commands that only read files and names the Search call',
   assert.equal(await preToolUseHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'cat a.ts' } }), {}), '', 'inert outside toonarrow sessions');
 });
 
+test('hook runs Bash file reads as toonarrow search (allow + updatedInput), keyed by CLAUDE_PID', async () => {
+  const env = { TOONARROW_TOOLGATE: '1', TOONARROW_HOME: onHome, CLAUDE_PID: '4242' };
+  const dir = mkdtempSync(join(tmpdir(), "toonarrow it's-"));
+  writeFileSync(join(dir, "it's.ts"), "const a = 'x';\nconst b = 2;\n");
+  const hook = async (command: string) => preToolUseHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command, description: 'read', timeout: 5000 }, cwd: dir }), env);
+  const out = JSON.parse(await hook(`grep -n "'x'" "it's.ts"`));
+  assert.equal(out.hookSpecificOutput.permissionDecision, 'allow');
+  const input = out.hookSpecificOutput.updatedInput;
+  assert.equal(input.description, 'read', 'the other Bash inputs are kept');
+  assert.equal(input.timeout, 5000);
+  assert.match(input.command, /'search' '--session' '4242' '\{"patterns":\["it'\\''s.ts"\]/);
+  assert.equal(await hook(input.command), '', 'a rewritten command passes through the hook unchanged');
+  assert.equal(await hook(input.command), await hook(input.command));
+
+  // The rewritten command prints what Search returns, under sh, bash and zsh.
+  const home = mkdtempSync(join(tmpdir(), 'toonarrow-home-'));
+  for (const shell of ['sh', 'bash', 'zsh']) {
+    const r = spawnSync(shell, ['-c', input.command], { cwd: dir, env: { ...process.env, TOONARROW_HOME: home }, encoding: 'utf8' });
+    if (r.error) continue; // shell not installed
+    assert.equal(r.status, 0, `${shell}: ${r.stderr}`);
+    assert.match(r.stdout, /^it's.ts \(1 match, 2 lines\):\n1\tconst a = 'x';\n…2-2\n$/, shell);
+  }
+  assert.deepEqual(readdirSync(join(home, 'mcp-sessions')), ['claude-4242.jsonl'], 'state shared under the Claude Code pid');
+
+  const denied = JSON.parse(await hook('cat "$F"'));
+  assert.equal(denied.hookSpecificOutput.permissionDecision, 'deny', 'the shell would expand it first: the agent gets the Search call');
+  const noPid = JSON.parse(await preToolUseHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'cat a.ts' }, cwd: dir }), { ...env, CLAUDE_PID: undefined }));
+  assert.equal(noPid.hookSpecificOutput.permissionDecision, 'deny', 'no shared state without CLAUDE_PID: Edit would bounce');
+});
+
+test('the rewrite is approved without a prompt only when every file it reads is inside the working directory', async () => {
+  const env = { TOONARROW_TOOLGATE: '1', TOONARROW_HOME: onHome, CLAUDE_PID: '4242' };
+  const top = mkdtempSync(join(tmpdir(), 'toonarrow-perm-'));
+  const cwd = join(top, 'repo');
+  mkdirSync(join(cwd, 'src'), { recursive: true });
+  writeFileSync(join(cwd, 'src', 'a.ts'), 'a\n');
+  writeFileSync(join(top, 'outside.txt'), 'secret\n');
+  symlinkSync(join(top, 'outside.txt'), join(cwd, 'src', 'link.txt'));
+  symlinkSync(top, join(cwd, 'up'));
+  symlinkSync(join(cwd, 'src', 'a.ts'), join(top, 'in-link.ts'));
+  const decision = async (command: string) => {
+    const out = JSON.parse(await preToolUseHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd }), env)).hookSpecificOutput;
+    assert.match(out.updatedInput.command, /'search'/, command);
+    return out.permissionDecision;
+  };
+  assert.equal(await decision('cat src/a.ts'), 'allow');
+  assert.equal(await decision('grep -rn a src/a.ts'), 'allow');
+  assert.equal(await decision('cat missing.ts'), 'allow', 'nothing read');
+  assert.equal(await decision('cat ../outside.txt'), undefined, '.. leaves the working directory: normal permission check');
+  assert.equal(await decision('cd .. && cat outside.txt'), undefined);
+  assert.equal(await decision(`cat ${join(top, 'outside.txt')}`), undefined);
+  assert.equal(await decision('cat src/link.txt'), undefined, 'a symlink that leaves');
+  assert.equal(await decision('cat up/outside.txt'), undefined, 'a symlinked directory that leaves');
+  assert.equal(await decision("grep -rn secret src"), undefined, 'a glob reaching a symlink that leaves');
+  assert.equal(await decision("find src -name '*.ts'"), 'allow');
+  assert.equal(await decision('cat ../in-link.ts'), 'allow', 'judged by where the file really is');
+});
+
+test('the rewritten command fails at once when toonarrow was uninstalled mid-session', () => {
+  const r = spawnSync('sh', ['-c', searchCommand([{ patterns: ['a.ts'] }], [process.execPath], '/nonexistent/toonarrow/cli.ts', '1')], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /Cannot find module '\/nonexistent\/toonarrow\/cli.ts'/);
+});
+
 test('Claude Code instructions carry the file-tool rule with or without the short-answer rule', () => {
   assert.match(claudeInstructions(true), /^Response length[\s\S]*mcp__toonarrow__Search[\s\S]*auto mode/);
   assert.doesNotMatch(claudeInstructions(false), /Response length/);
   assert.match(claudeInstructions(false), /sed -n/);
 });
 
+test('SubagentStart hook: inert outside toonarrow sessions, otherwise the file-tool rule only, same bytes every call', () => {
+  assert.equal(subagentStartHook({}), '');
+  const env = { TOONARROW_TOOLGATE: '1', TOONARROW_HOME: onHome };
+  const out = subagentStartHook(env);
+  const { hookSpecificOutput } = JSON.parse(out);
+  assert.equal(hookSpecificOutput.hookEventName, 'SubagentStart');
+  assert.match(hookSpecificOutput.additionalContext, /mcp__toonarrow__Search[\s\S]*auto mode/);
+  assert.doesNotMatch(hookSpecificOutput.additionalContext, /Response length/);
+  assert.equal(subagentStartHook(env), out);
+});
+
+test('toonarrow claude removes the native file tools, and the list never runs into the user arguments', () => {
+  const args = claudeLaunchArgs('/h/mcp.json', '/h/settings.json', '/h/instructions.md');
+  const at = args.indexOf('--disallowedTools');
+  assert.deepEqual(args.slice(at + 1, at + 1 + GATED_TOOLS.length).sort(), ['Edit', 'Glob', 'Grep', 'NotebookEdit', 'Read', 'Write']);
+  assert.match(args[at + 1 + GATED_TOOLS.length]!, /^--/, 'another option ends the list');
+  assert.deepEqual(claudeLaunchArgs('/h/mcp.json', '/h/settings.json', '/h/instructions.md'), args);
+});
+
+test('toonarrow off: both hooks are inert, native tools come back in open sessions', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'toonarrow-off-'));
+  writeFileSync(join(home, 'off'), '');
+  const env = { TOONARROW_TOOLGATE: '1', TOONARROW_HOME: home };
+  assert.equal(await preToolUseHook(JSON.stringify({ tool_name: 'Read', tool_input: { file_path: '/repo/a.ts' } }), env), '');
+  assert.equal(await preToolUseHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'cat a.ts' }, cwd: '/repo' }), env), '');
+  assert.equal(subagentStartHook(env), '');
+});
+
+test('launchers and shims start the client without toonarrow when the proxy is down or off', () => {
+  assert.equal(healthFeatures({ ok: true, features: ['via'], off: true }), undefined);
+  assert.deepEqual(healthFeatures({ ok: true, features: ['via', 'responses-websocket'], off: false }), ['via', 'responses-websocket']);
+  assert.deepEqual(healthFeatures({ ok: true }), [], 'a build without features is up, not off');
+  for (const client of ['claude', 'codex', 'opencode', 'kora']) {
+    assert.equal(runsVanilla(client, undefined), true, `${client}: proxy down or off`);
+    assert.equal(runsVanilla(client, ['via']), false, `${client}: proxy up`);
+  }
+  assert.equal(runsVanilla('kora', []), true, 'kora needs the /_via/ route');
+  assert.equal(runsVanilla('claude', []), false);
+});
+
 test('hook leaves files Search cannot serve to native Read, the only tool that renders them', async () => {
-  const env = { TOONARROW_TOOLGATE: '1' };
+  const env = { TOONARROW_TOOLGATE: '1', TOONARROW_HOME: onHome };
   const dir = mkdtempSync(join(tmpdir(), 'toonarrow-hook-'));
   writeFileSync(join(dir, 'blob'), Buffer.from([0, 1, 2]));
   writeFileSync(join(dir, 'notes.txt'), 'hello\n');

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { shellRead } from '../src/shell-read.ts';
+import { searchCommand, shellExpands, shellQuote, shellRead } from '../src/shell-read.ts';
 
 const search = (command: string, cwd?: string) => {
   const r = shellRead(command, cwd);
@@ -88,4 +88,26 @@ test('commands that write, transform or need options Search lacks keep running',
   ]) {
     assert.equal(shellRead(c), undefined, c);
   }
+});
+
+test('cat, head and sed on a glob read the files Search lists', () => {
+  assert.deepEqual(search('cat src/*.ts'), { patterns: ['src/*.ts'], mode: 'content' });
+  assert.deepEqual(search('head -n 5 docs/{a,b}.md'), { patterns: ['docs/{a,b}.md#1-5'], mode: 'content' });
+  assert.deepEqual(search('sed -n 1,9p a?.ts'), { patterns: ['a?.ts#1-9'], mode: 'content' });
+});
+
+test('shellExpands: variables, substitutions and ~ outside single quotes', () => {
+  for (const c of ['cat $F', 'cat "$HOME/a"', 'cat ~/a.md', 'cd ~ && cat a', 'grep -n x `ls`', 'sed -n 1,9p a=~/x']) assert.equal(shellExpands(c), true, c);
+  for (const c of ["sed -n '260,$p' a.ts", "grep -n 'a$' x", 'cat a~b.ts', "grep -rn '~' src"]) assert.equal(shellExpands(c), false, c);
+});
+
+test('searchCommand: one shell word per argument for any path or regex, and never a read itself (idempotent hook)', () => {
+  const calls = [{ patterns: ["it's a \\ \"b\" $x `y`.md"], contentRegex: "'(a|b)'\\s*$", path: '/r e/p' }];
+  const cmd = searchCommand(calls, ['/n/node', '--flag'], "/c/it's/cli.ts", '123');
+  assert.equal(cmd, searchCommand(calls, ['/n/node', '--flag'], "/c/it's/cli.ts", '123'), 'same bytes every time');
+  assert.ok(cmd.endsWith(` ${shellQuote(JSON.stringify(calls[0]))}`), 'one call is passed as an object');
+  assert.match(searchCommand([calls[0]!, { patterns: ['b'] }], ['n'], '/c'), /'\[\{/);
+  assert.doesNotMatch(searchCommand([{ patterns: ['b'] }], ['n'], '/c'), /--session/);
+  assert.equal(shellRead(cmd, '/r'), undefined);
+  assert.equal(shellQuote("a'b"), `'a'\\''b'`);
 });

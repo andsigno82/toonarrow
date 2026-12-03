@@ -100,8 +100,14 @@ export class McpSavingsIndex {
   }
 }
 
-/** Names of the toonarrow Search tool: Claude Code and Codex (`mcp__toonarrow__Search`), OpenCode (`toonarrow_Search`). */
+/**
+ * Names of the toonarrow Search tool: Claude Code and Codex (`mcp__toonarrow__Search`), OpenCode (`toonarrow_Search`).
+ * Claude Code's Bash results are looked up too: the PreToolUse hook runs Bash file reads as `toonarrow search`
+ * (src/mcp/cli-search.ts), which records its savings under the text Claude Code returns; other Bash output matches
+ * no record.
+ */
 const SEARCH_TOOL = /^(mcp__toonarrow__|toonarrow_)Search$/;
+const CLAUDE_BASH = 'Bash';
 
 /** The text of a tool result: a string, or a single text block. */
 function resultText(content: unknown): string | undefined {
@@ -122,7 +128,7 @@ export function searchResults(body: any, wire: Wire): string[] {
     for (const msg of body.messages) {
       if (!Array.isArray(msg?.content)) continue;
       for (const b of msg.content) {
-        if (msg.role === 'assistant' && b?.type === 'tool_use' && SEARCH_TOOL.test(b.name)) ids.add(b.id);
+        if (msg.role === 'assistant' && b?.type === 'tool_use' && (SEARCH_TOOL.test(b.name) || b.name === CLAUDE_BASH)) ids.add(b.id);
         else if (msg.role === 'user' && b?.type === 'tool_result' && !b.is_error && ids.has(b.tool_use_id)) add(b.content);
       }
     }

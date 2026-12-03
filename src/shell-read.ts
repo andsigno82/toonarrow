@@ -15,7 +15,7 @@ export interface SearchCall {
   contentRegex?: string;
   ignoreCase?: boolean;
   context?: number;
-  mode?: 'paths' | 'count';
+  mode?: 'paths' | 'content' | 'count';
 }
 
 export interface ShellRead {
@@ -38,6 +38,9 @@ const isReadFilter = (f: string): boolean => isLineFilter(f) || /^cat\s+-n$/.tes
 
 const escapeRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/** `cat`, `head` and `sed` print the files a glob names: Search lists them unless asked for content. */
+const contentRead = (patterns: string[]): SearchCall => (patterns.some((p) => /[*?[{]/.test(p)) ? { patterns, mode: 'content' } : { patterns });
+
 /**
  * A grep basic regular expression as a JavaScript one: `\|`, `\(`, `\)`, `\{`, `\}`, `\+`, `\?` are operators there
  * and the bare characters are literals. Undefined for POSIX classes (`[[:alpha:]]`), which JavaScript reads differently.
@@ -58,7 +61,7 @@ function basicToJs(re: string): string | undefined {
 function catRead(args: string[]): SearchCall | undefined {
   if (!args.length || args.some((a) => (a.startsWith('-') && a !== '-n') || !readable(a))) return undefined;
   const files = args.filter((a) => a !== '-n');
-  return files.length ? { patterns: files } : undefined;
+  return files.length ? contentRead(files) : undefined;
 }
 
 function headRead(args: string[]): SearchCall | undefined {
@@ -72,7 +75,7 @@ function headRead(args: string[]): SearchCall | undefined {
     else if (a.startsWith('-') || !readable(a)) return undefined;
     else files.push(a);
   }
-  return files.length && n > 0 ? { patterns: files.map((f) => `${f}#1-${n}`) } : undefined;
+  return files.length && n > 0 ? contentRead(files.map((f) => `${f}#1-${n}`)) : undefined;
 }
 
 /** `sed -n 'Ap'` or `sed -n 'A,Bp'` on files: a line range. Any other script or option may rewrite the lines. */
@@ -84,7 +87,7 @@ function sedRead(args: string[]): SearchCall | undefined {
   const files = rest.slice(1);
   if (!m || !files.length || !files.every(readable)) return undefined;
   const range = m[2] === '$' ? `#${m[1]}` : `#${m[1]}-${m[2] ?? m[1]}`;
-  return { patterns: files.map((f) => f + range) };
+  return contentRead(files.map((f) => f + range));
 }
 
 // grep options Search reproduces: recursion, line numbers, case, fixed strings, file names, context, counts, file lists.
@@ -241,4 +244,27 @@ export function shellRead(command: string, cwd?: string): ShellRead | undefined 
     searches.push(path ? { ...read.search, path } : read.search);
   }
   return searches.length ? { kinds, searches } : undefined;
+}
+
+/**
+ * True when the shell would expand something in `command` before the reads run: a variable, a command substitution or
+ * a `~` path outside single quotes. `toonarrow search` gets literal strings, so these reads stay with the agent.
+ */
+export const shellExpands = (command: string): boolean => /[$`]|(^|[\s=:])~/.test(command.replace(/'[^']*'/g, "''"));
+
+/** A word for sh, bash and zsh: single-quoted, with `'` written as `'\''`. */
+export const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/**
+ * The shell command that runs `searches` through `toonarrow search` (src/mcp/cli-search.ts): what the Claude Code and
+ * Codex PreToolUse hooks and the OpenCode plugin substitute for a shell command made only of file reads, so the model
+ * gets Search's output in the same turn. `node` is the interpreter and its options, `cliPath` toonarrow's cli file,
+ * `session` the pid that keys the state shared with the MCP server. One plain command: Claude Code's permission check flags a guard like
+ * `[ -f cli ] || { …; }` as obfuscation (2.1.335). If the cli file is gone (toonarrow uninstalled mid-session) node
+ * fails at once ("Cannot find module <cli>", exit code 1); the hook is gone with it, so the agent's retry runs the
+ * original command. Not itself a read shellRead recognises: a rewritten command passes through the hook unchanged.
+ */
+export function searchCommand(searches: SearchCall[], node: string[], cliPath: string, session?: string): string {
+  const call = JSON.stringify(searches.length === 1 ? searches[0] : searches);
+  return [...node, cliPath, 'search', ...(session ? ['--session', session] : []), call].map(shellQuote).join(' ');
 }

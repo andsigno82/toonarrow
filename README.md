@@ -54,8 +54,9 @@ sessions before routing any traffic through it.
 - **Replaces file tools.** An MCP server with `Search` (several files per call, folded grep results, tree-sitter
   outlines) and `Edit` (atomic batched edits with a read-gate): on by default with `toonarrow claude`, opt-in with
   `--toonarrow-tools` for OpenCode and Codex. On Claude Code, Bash commands that only read files (`cat`, `head`,
-  `sed -n` ranges, `grep`/`rg`, `find -name`) are redirected to `Search` too, with the equivalent call: Claude
-  Code's auto mode otherwise sends most file reads through the shell.
+  `sed -n` ranges, `grep`/`rg`, `find -name`) run as `Search` too, in the same turn: a hook rewrites them to
+  `toonarrow search`, which shares the session with the MCP server (Claude Code's auto mode otherwise sends most
+  file reads through the shell).
 - **Keeps answers short.** A short-answer rule appended to the main agent's instructions (on Codex, after your own
   `developer_instructions`, never instead of them).
 - **Keeps OpenAI's incremental turns.** Codex, OpenCode and Kora talk to the OpenAI Responses API over a WebSocket
@@ -126,7 +127,9 @@ by itself.
 
 ```bash
 toonarrow estimate --days 30  # what it would save on your local history, before routing traffic
-toonarrow status              # is the proxy running?
+toonarrow status              # on or off, and is the proxy running?
+toonarrow off                 # new sessions start without toonarrow; open ones pass through unchanged
+toonarrow on                  # back on for new sessions
 toonarrow stats --days 7      # tokens per model, session, client or day
 toonarrow dashboard           # open http://127.0.0.1:48700/_toonarrow/
 toonarrow skills --write      # keep descriptions only for the skills you use
@@ -135,11 +138,13 @@ toonarrow skills --write      # keep descriptions only for the skills you use
 Run a client explicitly through toonarrow, with options:
 
 ```bash
-toonarrow claude [args]                  # Search/Edit tools, native file tools and Bash file reads redirected
-toonarrow opencode --toonarrow-tools     # also swap OpenCode's native file tools
-toonarrow codex --toonarrow-tools        # also offer Search/Edit to Codex
+toonarrow claude [args]                  # Search/Edit tools, native file tools removed, Bash file reads redirected
+toonarrow opencode --toonarrow-tools     # also swap OpenCode's native file tools, shell file reads run as Search
+toonarrow codex --toonarrow-tools        # also offer Search/Edit to Codex, shell file reads run as Search
 toonarrow codex --toonarrow-no-brief     # without the short-answer rule
 ```
+
+With the proxy stopped or toonarrow off, these commands start the client exactly as typed, without toonarrow.
 
 ### Clients started outside a shell
 

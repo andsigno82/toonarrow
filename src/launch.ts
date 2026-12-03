@@ -1,21 +1,28 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, extname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HOME_DIR, loadConfig } from './config.ts';
+import { HOME_DIR, isOff, loadConfig } from './config.ts';
 import { codexDeveloperInstructions } from './codex-config.ts';
+import { splitChain, splitPipe, stripRedirections } from './compress/shell/common.ts';
 import { BRIEF_GUIDANCE, fileToolGuidance } from './guidance.ts';
-import { MAX_FILE_BYTES, isBinary, splitRange } from './mcp/files.ts';
+import { MAX_FILE_BYTES, expand, isBinary, splitRange } from './mcp/files.ts';
 import { currentPlatform } from './platform/index.ts';
-import { type SearchCall, shellRead } from './shell-read.ts';
+import { type SearchCall, searchCommand, shellExpands, shellQuote, shellRead } from './shell-read.ts';
 
 // Sibling of this module: cli.ts when run from source, cli.js in the npm build.
 const CLI_PATH = fileURLToPath(new URL(`./cli${extname(fileURLToPath(import.meta.url))}`, import.meta.url));
-const NODE_ARGS = ['--disable-warning=ExperimentalWarning', CLI_PATH];
+const NODE_FLAGS = ['--disable-warning=ExperimentalWarning'];
+const NODE_ARGS = [...NODE_FLAGS, CLI_PATH];
 
-/** Native file tools replaced by mcp__toonarrow__Search / mcp__toonarrow__Edit while the gate is on. */
-export const GATED_TOOLS = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
+/**
+ * Native file tools replaced by mcp__toonarrow__Search / mcp__toonarrow__Edit: removed from the session (main agent and
+ * subagents) with --disallowedTools, and still denied by the PreToolUse hook as a backstop while the gate is on.
+ */
+// No MultiEdit: Claude Code 2.1.335 no longer has it and warns on every launch about a deny rule for an unknown tool.
+export const GATED_TOOLS = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'NotebookEdit'];
 export const TOOLGATE_ENV = 'TOONARROW_TOOLGATE';
 
 const READ_TOOLS = new Set(['Read', 'Grep', 'Glob']);
@@ -60,21 +67,74 @@ function searchSkips(search: SearchCall): boolean {
   });
 }
 
+/** The hooks act only in sessions started by `toonarrow claude`, and never while toonarrow is off. */
+const gateOn = (env: NodeJS.ProcessEnv): boolean => env[TOOLGATE_ENV] === '1' && !isOff(env.TOONARROW_HOME ?? HOME_DIR);
+
+/** Files a glob may reach in the permission check: at least as many as Search scans (src/mcp/search.ts). */
+const PERMISSION_SCAN_LIMIT = 5000;
+
+/** True when `p` is `dir` or below it; both already real paths. */
+const within = (dir: string, p: string): boolean => {
+  const rel = relative(dir, p);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+};
+
+/**
+ * True when every file the Search calls would read or list lies inside `boundary` (default: the hook's working
+ * directory) once symlinks are resolved: the files their patterns reach (globs expanded as Search expands them, `..`
+ * resolved), relative to each call's path. Patterns that reach no file read nothing.
+ */
+async function readsInside(searches: SearchCall[], cwd: string | undefined, boundary: string | undefined = cwd): Promise<boolean> {
+  if (!cwd || !boundary) return false;
+  const base = realpathOr(boundary);
+  for (const s of searches) {
+    const { targets } = await expand(s.patterns, resolve(cwd, s.path ?? '.'), PERMISSION_SCAN_LIMIT);
+    if (!targets.every((t) => within(base, realpathOr(t.abs)))) return false;
+  }
+  return true;
+}
+
+/**
+ * The Search calls a Codex or OpenCode hook runs in place of `command`, or undefined when the command runs as typed:
+ * not made only of reads Search reproduces, a file Search skips, something the shell would expand first (`toonarrow
+ * search` gets literal strings), or a file outside `boundary`. Those clients judge the rewritten command with their own
+ * permission rules, which no longer see the paths: a read outside the boundary keeps its original command, and with it
+ * the client's own check.
+ */
+async function insideReads(command: string, cwd: string | undefined, boundary: string | undefined): Promise<SearchCall[] | undefined> {
+  const read = command ? shellRead(command, cwd) : undefined;
+  if (!read || read.searches.some(searchSkips) || shellExpands(command)) return undefined;
+  return (await readsInside(read.searches, cwd, boundary)) ? read.searches : undefined;
+}
+
+/**
+ * Runs the tool with `input` in place of the model's (Claude Code's updatedInput). `allow` approves it without a
+ * prompt; otherwise Claude Code evaluates the new command under the session's permission rules and mode.
+ */
+const rewrite = (input: Record<string, unknown>, allow: boolean): string =>
+  JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', ...(allow ? { permissionDecision: 'allow' } : {}), updatedInput: input } });
+
 const deny = (reason: string): string => JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
 
 /**
  * Claude Code PreToolUse hook, active when the session was started by `toonarrow claude`: denies native file tools,
- * and Bash commands that only read files (src/shell-read.ts), naming the Search call that serves the same read.
+ * and rewrites Bash commands that only read files (src/shell-read.ts) into `toonarrow search` with the same reads, so
+ * the model gets Search's output in the same turn (the RTK pattern: allow + updatedInput). The rewritten command shares
+ * its session state with the MCP server through CLAUDE_PID (src/session-share.ts): what it shows counts as read for
+ * mcp__toonarrow__Edit. Without CLAUDE_PID, or when the shell would expand variables or `~` first, the command is
+ * denied with the equivalent Search call instead; reads Search cannot serve run untouched.
  */
 export async function preToolUseHook(input: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
-  if (env[TOOLGATE_ENV] !== '1') return '';
+  if (!gateOn(env)) return '';
   let tool = '';
   let filePath = '';
   let command = '';
   let cwd: string | undefined;
+  let toolInput: Record<string, unknown> = {};
   try {
     const event = JSON.parse(input);
     tool = event.tool_name ?? '';
+    if (event.tool_input && typeof event.tool_input === 'object') toolInput = event.tool_input;
     filePath = event.tool_input?.file_path ?? '';
     command = typeof event.tool_input?.command === 'string' ? event.tool_input.command : '';
     cwd = typeof event.cwd === 'string' ? event.cwd : undefined;
@@ -84,6 +144,13 @@ export async function preToolUseHook(input: string, env: NodeJS.ProcessEnv = pro
   if (tool === 'Bash') {
     const read = command ? shellRead(command, cwd) : undefined;
     if (!read || read.searches.some(searchSkips)) return '';
+    const session = env.CLAUDE_PID;
+    if (session && /^\d+$/.test(session) && !shellExpands(command)) {
+      // Approved without a prompt only for reads inside the working directory (Andrea's decision); the rest goes through
+      // the normal permission check, as the original command would.
+      const allow = await readsInside(read.searches, cwd);
+      return rewrite({ ...toolInput, command: searchCommand(read.searches, [process.execPath, ...NODE_FLAGS], CLI_PATH, session) }, allow);
+    }
     const calls = read.searches.map((s) => `mcp__toonarrow__Search ${JSON.stringify(s)}`).join('; ');
     return deny(
       `toonarrow: file reads go through mcp__toonarrow__Search in this session, not through Bash (${[...new Set(read.kinds)].join(', ')}). Equivalent ${read.searches.length > 1 ? 'calls, which can run in parallel' : 'call'}: ${calls}. Bash stays available for building, testing, git and other commands.`,
@@ -102,7 +169,16 @@ export async function preToolUseHook(input: string, env: NodeJS.ProcessEnv = pro
  * this note, appended to the system prompt after it, settles the conflict for toonarrow sessions.
  */
 const CLAUDE_TOOLS_NOTE =
-  'This holds in every permission mode, auto mode included: it replaces any general advice to read or search files with cat, head, sed -n, grep or find through Bash. Read-only Bash commands of that kind are denied by a hook that names the equivalent Search call.';
+  'This holds in every permission mode, auto mode included: it replaces any general advice to read or search files with cat, head, sed -n, grep or find through Bash. Read-only Bash commands of that kind are run as the equivalent Search call by a hook, or denied with that call when the shell would expand variables in them.';
+
+/**
+ * Claude Code SubagentStart hook, active like preToolUseHook: subagents do not get `--append-system-prompt-file`, so
+ * the file-tool rule reaches them as additionalContext (the short-answer rule does not: they report to the parent).
+ */
+export function subagentStartHook(env: NodeJS.ProcessEnv = process.env): string {
+  if (!gateOn(env)) return '';
+  return JSON.stringify({ hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: fileToolGuidance('mcp__toonarrow__Search', 'mcp__toonarrow__Edit', CLAUDE_TOOLS_NOTE) } });
+}
 
 /** Client shims written by `toonarrow install`; the directory goes first in PATH (Fermat-style `claude` shim). */
 export const SHIM_DIR = join(HOME_DIR, 'bin');
@@ -189,12 +265,10 @@ export const shimScript = (client: string): string => currentPlatform().shimScri
  * like Fermat's `claude` shim. With toonarrow off the client runs exactly as without toonarrow (Fermat's vanilla mode).
  */
 export async function launchShim(client: string, argv: string[]): Promise<number> {
-  const passthrough = (): Promise<number> => run(resolveClientBin(client), argv, envWithPath(process.env, pathWithoutShims()));
-  if (process.env[SHIM_GUARD] === client) return passthrough();
+  if (process.env[SHIM_GUARD] === client) return passthrough(client, argv);
   process.env[SHIM_GUARD] = client;
   const config = loadConfig();
-  const features = await proxyFeatures(`http://${config.host}:${config.port}`);
-  if (!features || (client === 'kora' && !features.includes('via'))) return passthrough();
+  if (runsVanilla(client, await proxyFeatures(`http://${config.host}:${config.port}`))) return passthrough(client, argv);
   switch (client) {
     case 'claude':
       return launchClaude(argv);
@@ -209,21 +283,40 @@ export async function launchShim(client: string, argv: string[]): Promise<number
   }
 }
 
-async function proxyUp(base: string): Promise<boolean> {
-  return (await proxyFeatures(base)) !== undefined;
+/**
+ * True when a shim or launcher must start the client as without toonarrow: no proxy answering, toonarrow off (the
+ * proxy then answers like a missing one, see healthFeatures), or for Kora a build without the /_via/ route.
+ */
+export const runsVanilla = (client: string, features: string[] | undefined): boolean => !features || (client === 'kora' && !features.includes('via'));
+
+/** Routes announced by a `/_toonarrow/health` body; undefined when toonarrow is off, which new sessions treat as down. */
+export function healthFeatures(body: unknown): string[] | undefined {
+  const health = (body && typeof body === 'object' ? body : {}) as { features?: unknown; off?: unknown };
+  if (health.off === true) return undefined;
+  return Array.isArray(health.features) ? health.features.filter((f): f is string => typeof f === 'string') : [];
 }
 
-/** Features announced by a running toonarrow (`/_toonarrow/health`), or undefined when none answers. */
+/** Features announced by a running toonarrow, or undefined when none answers or toonarrow is off. */
 async function proxyFeatures(base: string): Promise<string[] | undefined> {
+  if (isOff()) return undefined;
   try {
     const res = await fetch(`${base}/_toonarrow/health`, { signal: AbortSignal.timeout(1000) });
     if (!res.ok) return undefined;
-    const body = (await res.json()) as { features?: unknown };
-    return Array.isArray(body.features) ? body.features.filter((f): f is string => typeof f === 'string') : [];
+    return healthFeatures(await res.json());
   } catch {
     return undefined;
   }
 }
+
+/**
+ * The real client with the arguments and environment it was given, as if toonarrow were not installed: what shims
+ * and launchers run while the proxy is down or toonarrow is off. Only the shim directory leaves PATH.
+ */
+function passthrough(client: string, args: string[]): Promise<number> {
+  return run(process.env[`TOONARROW_${client.toUpperCase()}_BIN`] ?? resolveClientBin(client), args, envWithPath(process.env, pathWithoutShims()));
+}
+
+const vanillaNotice = (base: string, client: string): string => `toonarrow: proxy not running on ${base} (or off); starting ${client} without toonarrow`;
 
 function run(bin: string, args: string[], env: NodeJS.ProcessEnv): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -257,25 +350,53 @@ export async function launchClaude(argv: string[]): Promise<number> {
   const { brief, args } = splitLauncherFlags(argv);
   const config = loadConfig();
   const base = `http://${config.host}:${config.port}`;
+  if (runsVanilla('claude', await proxyFeatures(base))) {
+    console.error(vanillaNotice(base, 'claude'));
+    return passthrough('claude', args);
+  }
   mkdirSync(HOME_DIR, { recursive: true });
   const mcpPath = join(HOME_DIR, 'claude-mcp.json');
   const settingsPath = join(HOME_DIR, 'claude-settings.json');
-  writeFileSync(mcpPath, JSON.stringify({ mcpServers: { toonarrow: { command: process.execPath, args: [...NODE_ARGS, 'mcp'] } } }, null, 2));
-  const hookCommand = [process.execPath, ...NODE_ARGS, 'hook', 'pretooluse'].map((a) => `'${a}'`).join(' ');
-  writeFileSync(settingsPath, JSON.stringify({ hooks: { PreToolUse: [{ matcher: [...GATED_TOOLS, 'Bash'].join('|'), hooks: [{ type: 'command', command: hookCommand }] }] } }, null, 2));
+  // alwaysLoad: Search/Edit stay in context instead of deferred behind ToolSearch, for the main agent and subagents.
+  writeFileSync(mcpPath, JSON.stringify({ mcpServers: { toonarrow: { command: process.execPath, args: [...NODE_ARGS, 'mcp', '--claude-session'], alwaysLoad: true } } }, null, 2));
+  // A no-op once the cli file is gone (toonarrow uninstalled mid-session): the session keeps running untouched.
+  const hookCommand = (event: string): string => `[ ! -f '${CLI_PATH}' ] || ${[process.execPath, ...NODE_ARGS, 'hook', event].map((a) => `'${a}'`).join(' ')}`;
+  writeFileSync(
+    settingsPath,
+    JSON.stringify(
+      {
+        hooks: {
+          PreToolUse: [{ matcher: [...GATED_TOOLS, 'Bash'].join('|'), hooks: [{ type: 'command', command: hookCommand('pretooluse') }] }],
+          SubagentStart: [{ hooks: [{ type: 'command', command: hookCommand('subagentstart') }] }],
+        },
+      },
+      null,
+      2,
+    ),
+  );
 
   const env = cleanEnv();
   env[TOOLGATE_ENV] = '1';
-  if (await proxyUp(base)) env.ANTHROPIC_BASE_URL = `${base}/anthropic`;
-  else {
-    delete env.ANTHROPIC_BASE_URL;
-    console.error(`toonarrow: proxy not running on ${base} (start it with "toonarrow serve" or "toonarrow install"); continuing with tools only`);
-  }
+  env.ANTHROPIC_BASE_URL = `${base}/anthropic`;
   const instructionsPath = join(HOME_DIR, 'claude-instructions.md');
   writeFileSync(instructionsPath, claudeInstructions(brief) + '\n');
-  const extra = ['--mcp-config', mcpPath, '--settings', settingsPath, '--append-system-prompt-file', instructionsPath];
-  return run(env.TOONARROW_CLAUDE_BIN ?? resolveClientBin('claude'), [...extra, ...args], env);
+  return run(env.TOONARROW_CLAUDE_BIN ?? resolveClientBin('claude'), [...claudeLaunchArgs(mcpPath, settingsPath, instructionsPath), ...args], env);
 }
+
+/**
+ * Flags `toonarrow claude` puts before the user's arguments (never on a passthrough). --disallowedTools takes a list
+ * of values, so another option follows it: it can never absorb the user's prompt as a tool name.
+ */
+export const claudeLaunchArgs = (mcpPath: string, settingsPath: string, instructionsPath: string): string[] => [
+  '--disallowedTools',
+  ...GATED_TOOLS,
+  '--mcp-config',
+  mcpPath,
+  '--settings',
+  settingsPath,
+  '--append-system-prompt-file',
+  instructionsPath,
+];
 
 /** OpenCode provider id -> toonarrow upstream name, and the path suffix its SDK expects in baseURL. */
 const OPENCODE_PROVIDERS: Record<string, string> = {
@@ -309,15 +430,19 @@ export function opencodeOpenaiAuth(env: NodeJS.ProcessEnv = process.env): 'oauth
  * Shell deny rules were tried and dropped: OpenCode only answers "Permission denied: shell" and GLM
  * then probed Code Mode and spawned subagents instead of switching to toonarrow_Search.
  */
-export function opencodeConfig(base: string | undefined, instructionsPath: string | undefined, tools: boolean, openaiAuth?: 'oauth' | 'api'): Record<string, unknown> {
+export function opencodeConfig(base: string | undefined, instructionsPath: string | undefined, tools: boolean, openaiAuth?: 'oauth' | 'api', session?: string): Record<string, unknown> {
   const config: Record<string, unknown> = {};
   // Merged with the user's own instructions (verified: arrays from config sources are concatenated).
   if (instructionsPath) config.instructions = [instructionsPath];
   if (tools) {
     // OpenCode 2.x schema; codemode: false exposes toonarrow_Search/toonarrow_Edit as direct tools
     // instead of hiding them behind the `execute` Code Mode runtime.
-    config.mcp = { servers: { toonarrow: { type: 'local', command: [process.execPath, ...NODE_ARGS, 'mcp'], codemode: false } } };
+    const mcp = [process.execPath, ...NODE_ARGS, 'mcp', ...(session ? ['--session', session] : [])];
+    config.mcp = { servers: { toonarrow: { type: 'local', command: mcp, codemode: false } } };
     config.tools = Object.fromEntries(OPENCODE_GATED_TOOLS.map((t) => [t, false]));
+    // V2 plugin entry (a directory): shell commands that only read files run as `toonarrow search`, sharing the MCP
+    // server's session (opencodeShellRewrite).
+    if (session) config.plugins = [{ package: OPENCODE_PLUGIN_DIR, options: { node: [process.execPath, ...NODE_FLAGS], cli: CLI_PATH, session } }];
   }
   if (base) {
     const providers = { ...OPENCODE_PROVIDERS };
@@ -336,9 +461,11 @@ export async function launchOpencode(argv: string[]): Promise<number> {
   const { tools, brief, args } = splitLauncherFlags(argv);
   const config = loadConfig();
   const base = `http://${config.host}:${config.port}`;
+  if (runsVanilla('opencode', await proxyFeatures(base))) {
+    console.error(vanillaNotice(base, 'opencode'));
+    return passthrough('opencode', args);
+  }
   const env = cleanEnv();
-  const up = await proxyUp(base);
-  if (!up) console.error(`toonarrow: proxy not running on ${base} (start it with "toonarrow serve" or "toonarrow install"); continuing with tools only`);
   mkdirSync(HOME_DIR, { recursive: true });
   const note = 'They are direct tools in your tool list: call toonarrow_Search and toonarrow_Edit directly, never through execute or Code Mode.';
   const sections = [...(brief ? [BRIEF_GUIDANCE] : []), ...(tools ? [fileToolGuidance('toonarrow_Search', 'toonarrow_Edit', note)] : [])];
@@ -347,8 +474,75 @@ export async function launchOpencode(argv: string[]): Promise<number> {
     instructionsPath = join(HOME_DIR, 'opencode-instructions.md');
     writeFileSync(instructionsPath, sections.join('\n\n') + '\n');
   }
-  env.OPENCODE_CONFIG_CONTENT = JSON.stringify(opencodeConfig(up ? base : undefined, instructionsPath, tools, opencodeOpenaiAuth()));
+  // The launcher's pid keys the state its MCP server shares with the rewritten shell reads: it lives as long as OpenCode.
+  env.OPENCODE_CONFIG_CONTENT = JSON.stringify(opencodeConfig(base, instructionsPath, tools, opencodeOpenaiAuth(), String(process.pid)));
   return run(env.TOONARROW_OPENCODE_BIN ?? resolveClientBin('opencode'), ['--standalone', ...args], env);
+}
+
+/** The toonarrow OpenCode plugin (src/opencode-plugin/): a directory, as OpenCode 2.x requires of local plugins. */
+export const OPENCODE_PLUGIN_DIR = fileURLToPath(new URL('./opencode-plugin', import.meta.url));
+
+/** One OpenCode 2.x permission rule, as an agent's merged `permissions` list carries it. */
+export interface OpencodeRule {
+  action: string;
+  resource: string;
+  effect: string;
+}
+
+/**
+ * OpenCode's whole-value wildcard (`*` any run of characters, `?` one) as a regex; a shell pattern ending in ` *` also
+ * matches the command without arguments (OpenCode 2.x permissions docs).
+ */
+function wildcard(pattern: string): RegExp {
+  const body = (p: string): string => [...p].map((c) => (c === '*' ? '[\\s\\S]*' : c === '?' ? '[\\s\\S]' : c.replace(/[.+^${}()|[\]\\]/g, '\\$&'))).join('');
+  return pattern.endsWith(' *') ? new RegExp(`^${body(pattern.slice(0, -2))}(?: [\\s\\S]*)?$`) : new RegExp(`^${body(pattern)}$`);
+}
+
+/** OpenCode's verdict on a `shell` action over `resources`: last matching rule per resource, no match asks; any deny, else any ask. */
+export function opencodeShellVerdict(rules: OpencodeRule[], resources: string[]): 'allow' | 'ask' | 'deny' {
+  const shell = rules.filter((r) => wildcard(r.action).test('shell'));
+  const effects = resources.map((res) => shell.findLast((r) => wildcard(r.resource).test(res))?.effect ?? 'ask');
+  return effects.includes('deny') ? 'deny' : effects.every((e) => e === 'allow') ? 'allow' : 'ask';
+}
+
+/**
+ * Every string OpenCode's scanner may check for `command`, and more: the whole command, each step of a chain, each
+ * stage of a pipeline, with and without redirections. A rewrite needs all of them allowed, so it never lifts a rule.
+ */
+function shellResources(command: string): string[] {
+  const out = new Set([command.trim()]);
+  for (const step of splitChain(command.trim())) {
+    for (const part of [step, ...splitPipe(step)]) for (const s of [part.trim(), stripRedirections(part).trim()]) if (s) out.add(s);
+  }
+  return [...out];
+}
+
+/** What the toonarrow OpenCode plugin sends for a `shell` call (src/opencode-plugin/index.ts). */
+export interface OpencodeShellCall {
+  command: string;
+  /** The tool's `workdir`, resolved against `directory`. */
+  cwd: string;
+  /** The session's location: OpenCode asks `external_directory` for anything outside it. */
+  directory: string;
+  /** The agent's merged permission rules, then the session's. */
+  rules: OpencodeRule[];
+  session: string;
+}
+
+/**
+ * The command the toonarrow OpenCode plugin runs in place of a `shell` call made only of file reads, or undefined to
+ * run it as typed. OpenCode 2.4.2 evaluates its permissions on the command after `execute.before` (verified: a
+ * rewritten `cat` no longer meets a `cat *` deny rule), so the rewrite happens only when OpenCode would allow the
+ * original command and the rewritten one without a prompt, and only for files inside the session's directory (no
+ * `external_directory` check is skipped): the same verdict either way. Inert while toonarrow is off.
+ */
+export async function opencodeShellRewrite(call: OpencodeShellCall, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
+  if (isOff(env.TOONARROW_HOME ?? HOME_DIR) || !/^\d+$/.test(call.session)) return undefined;
+  if (opencodeShellVerdict(call.rules, shellResources(call.command)) !== 'allow') return undefined;
+  const searches = await insideReads(call.command, call.cwd, call.directory);
+  if (!searches) return undefined;
+  const command = searchCommand(searches, [process.execPath, ...NODE_FLAGS], CLI_PATH, call.session);
+  return opencodeShellVerdict(call.rules, [command]) === 'allow' ? command : undefined;
 }
 
 /**
@@ -361,14 +555,13 @@ export async function launchKora(argv: string[]): Promise<number> {
   const { args } = splitLauncherFlags(argv);
   const config = loadConfig();
   const base = `http://${config.host}:${config.port}`;
-  const env = cleanEnv();
   const features = await proxyFeatures(base);
-  if (features?.includes('via')) env.KORA_LLM_PROXY = base;
-  else {
-    delete env.KORA_LLM_PROXY;
-    const why = features ? 'is an older build without the /_via/ route (restart it)' : 'is not running (start it with "toonarrow serve" or "toonarrow install")';
-    console.error(`toonarrow: proxy on ${base} ${why}; running Kora directly`);
+  if (runsVanilla('kora', features)) {
+    console.error(features ? `toonarrow: proxy on ${base} is an older build without the /_via/ route (restart it); starting kora without toonarrow` : vanillaNotice(base, 'kora'));
+    return passthrough('kora', args);
   }
+  const env = cleanEnv();
+  env.KORA_LLM_PROXY = base;
   return run(env.TOONARROW_KORA_BIN ?? resolveClientBin('kora'), args, env);
 }
 
@@ -495,29 +688,135 @@ const CODEX_TOOLS_NOTE =
  * configured one, so the configured text comes first and toonarrow's sections follow; when it cannot be read
  * the guidance is left out rather than dropping the user's instructions.
  */
-export function codexGuidanceOverrides(tools: boolean, brief: boolean, own: { value?: string; unreadable?: string }): { args: string[]; warning?: string } {
+export function codexGuidanceOverrides(tools: boolean, brief: boolean, own: { value?: string; unreadable?: string }, session?: string): { args: string[]; warning?: string } {
   const toml = (s: string): string => JSON.stringify(s);
-  const args = tools ? ['-c', `mcp_servers.toonarrow={command=${toml(process.execPath)},args=[${[...NODE_ARGS, 'mcp'].map(toml).join(',')}]}`] : [];
+  const mcp = [...NODE_ARGS, 'mcp', ...(session ? ['--session', session] : [])];
+  // Codex starts MCP servers with a filtered environment that drops TOONARROW_HOME (verified on 0.172.0): the server
+  // gets the launcher's home explicitly, so its session log and savings land where `toonarrow search` and the proxy look.
+  const args = tools ? ['-c', `mcp_servers.toonarrow={command=${toml(process.execPath)},args=[${mcp.map(toml).join(',')}],env={TOONARROW_HOME=${toml(HOME_DIR)}}}`] : [];
   const sections = [...(brief ? [BRIEF_GUIDANCE] : []), ...(tools ? [fileToolGuidance('tools.mcp__toonarrow__Search', 'tools.mcp__toonarrow__Edit', CODEX_TOOLS_NOTE)] : [])];
   if (!sections.length) return { args };
   if (own.unreadable) return { args, warning: `toonarrow: developer_instructions in ${own.unreadable} is not a plain TOML string; toonarrow's guidance is not added` };
   return { args: [...args, '-c', `developer_instructions=${toml([own.value?.trim(), ...sections].filter(Boolean).join('\n\n'))}`] };
 }
 
+/** Codex's tool name for shell calls in hook events (`exec_command`, `shell`, and their code-mode nested calls). */
+const CODEX_HOOK_MATCHER = '^Bash$';
+const CODEX_HOOK_TIMEOUT_SEC = 30;
+/** Trust key of the first PreToolUse handler of the `-c` layer (Codex 0.172 hooks/src/engine/discovery.rs). */
+const CODEX_HOOK_STATE_KEY = '/<session-flags>/config.toml:pre_tool_use:0:0';
+
+/** The Codex PreToolUse hook command; a no-op once the cli file is gone (toonarrow uninstalled mid-session). */
+export const codexHookCommand = (session: string): string =>
+  `[ ! -f ${shellQuote(CLI_PATH)} ] || ${[process.execPath, ...NODE_ARGS, 'hook', 'codex', session].map(shellQuote).join(' ')}`;
+
+/** JSON with object keys sorted at every level, as serde_json's sort_all_objects leaves it. */
+const sortedJson = (v: unknown): string =>
+  Array.isArray(v) ? `[${v.map(sortedJson).join(',')}]` : v && typeof v === 'object' ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${sortedJson((v as Record<string, unknown>)[k])}`).join(',')}}` : JSON.stringify(v);
+
+/**
+ * The hash Codex trusts a command hook under (hook_hash + version_for_toml in Codex 0.172): sha256 of the normalized
+ * handler identity as JSON with sorted keys. Codex runs a configured hook only once its `trusted_hash` matches.
+ */
+export function codexHookTrustHash(command: string, matcher: string = CODEX_HOOK_MATCHER, timeout: number = CODEX_HOOK_TIMEOUT_SEC): string {
+  const identity = { event_name: 'pre_tool_use', matcher, hooks: [{ type: 'command', command, timeout, async: false }] };
+  return `sha256:${createHash('sha256').update(sortedJson(identity)).digest('hex')}`;
+}
+
+/**
+ * The `-c` overrides that install the PreToolUse hook for this run only: the hook in the session-flags layer and its
+ * trust in the same layer (Codex reads `hooks.state` from the user and session-flags layers), so nothing is written to
+ * the user's config and no other hook is trusted. Verified on Codex 0.172.0: without the state the hook is skipped as
+ * untrusted; `--dangerously-bypass-hook-trust` would also run every untrusted hook of the user's projects.
+ */
+export function codexHookOverrides(session: string): string[] {
+  const toml = (s: string): string => JSON.stringify(s);
+  const command = codexHookCommand(session);
+  return [
+    '-c',
+    `hooks.PreToolUse=[{matcher=${toml(CODEX_HOOK_MATCHER)},hooks=[{type="command",command=${toml(command)},timeout=${CODEX_HOOK_TIMEOUT_SEC}}]}]`,
+    '-c',
+    `hooks.state={${toml(CODEX_HOOK_STATE_KEY)}={trusted_hash=${toml(codexHookTrustHash(command))}}}`,
+  ];
+}
+
+/**
+ * True when Codex execution rules could judge a file read stricter than `toonarrow search`: a `prompt` or `forbidden`
+ * decision in a `.rules` file of `$CODEX_HOME/rules` or of a `.codex/rules` directory from `cwd` up. The rewritten
+ * command is classified by those rules in place of the original, so it would escape them: the hook then stays out.
+ */
+function codexRulesRestrict(cwd: string, env: NodeJS.ProcessEnv): boolean {
+  const dirs = [join(codexHome(env), 'rules')];
+  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
+    dirs.push(join(dir, '.codex', 'rules'));
+    if (dirname(dir) === dir) break;
+  }
+  return dirs.some((d) => {
+    let names: string[];
+    try {
+      names = readdirSync(d).filter((n) => n.endsWith('.rules'));
+    } catch {
+      return false;
+    }
+    return names.some((n) => {
+      try {
+        return /\bdecision\s*=\s*["'](?:prompt|forbidden)["']/.test(readFileSync(join(d, n), 'utf8'));
+      } catch {
+        return true; // a rules file it cannot read may hold either
+      }
+    });
+  });
+}
+
+/**
+ * Codex PreToolUse hook, installed by `toonarrow codex --toonarrow-tools` (codexHookOverrides): a shell call made only
+ * of file reads Search reproduces, all inside the call's working directory, runs as `toonarrow search` sharing the
+ * session of the launcher's MCP server. Codex 0.172 applies `updatedInput` only with `permissionDecision: allow`, then
+ * still runs its own approval and sandbox checks on the new command (verified: a read-only sandbox still blocked its
+ * writes); the model's history keeps its own command. Reads outside the working directory, commands Codex rules may
+ * prompt for or forbid, and everything else run as typed. Inert while toonarrow is off.
+ */
+export async function codexPreToolUseHook(input: string, session: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  if (isOff(env.TOONARROW_HOME ?? HOME_DIR) || !/^\d+$/.test(session)) return '';
+  let toolInput: Record<string, unknown> = {};
+  let cwd: string | undefined;
+  try {
+    const event = JSON.parse(input);
+    if (event.tool_name !== 'Bash' || !event.tool_input || typeof event.tool_input !== 'object') return '';
+    toolInput = event.tool_input;
+    cwd = typeof event.cwd === 'string' ? event.cwd : undefined;
+  } catch {
+    return '';
+  }
+  const command = typeof toolInput.command === 'string' ? toolInput.command : '';
+  if (!cwd || codexRulesRestrict(cwd, env)) return '';
+  const searches = await insideReads(command, cwd, cwd);
+  if (!searches) return '';
+  return rewrite({ ...toolInput, command: searchCommand(searches, [process.execPath, ...NODE_FLAGS], CLI_PATH, session) }, true);
+}
+
 export async function launchCodex(argv: string[]): Promise<number> {
   const { tools, brief, args } = splitLauncherFlags(argv);
   const config = loadConfig();
   const base = `http://${config.host}:${config.port}`;
+  if (runsVanilla('codex', await proxyFeatures(base))) {
+    // A session recorded under toonarrow 0.1.x's custom provider only opens with that provider: the one override kept.
+    if (codexResumeProvider(args) === 'toonarrow') {
+      console.error(`toonarrow: proxy not running on ${base} (or off); resuming the toonarrow session against the ChatGPT backend directly, uncompressed`);
+      return passthrough('codex', [...codexProviderOverrides('toonarrow', false, base), ...args]);
+    }
+    console.error(vanillaNotice(base, 'codex'));
+    return passthrough('codex', args);
+  }
   const env = cleanEnv();
   // The MCP file tools are opt-in on Codex: its code mode defers MCP tools (not described to the model), and
   // for plain file reads Search returns no fewer bytes than cat.
-  const guidance = codexGuidanceOverrides(tools, brief, codexDeveloperInstructions(args, env));
+  // With the file tools, shell file reads run as `toonarrow search` (codexPreToolUseHook), sharing the MCP server's
+  // session under the launcher's pid: it lives as long as Codex.
+  const session = tools ? String(process.pid) : undefined;
+  const guidance = codexGuidanceOverrides(tools, brief, codexDeveloperInstructions(args, env), session);
   if (guidance.warning) console.error(guidance.warning);
-  const extra = [...guidance.args];
-  const resumed = codexResumeProvider(args, env);
-  const up = await proxyUp(base);
-  if (!up && resumed === 'toonarrow') console.error(`toonarrow: proxy not running on ${base}; resuming against the ChatGPT backend directly, uncompressed`);
-  else if (!up) console.error(`toonarrow: proxy not running on ${base} (start it with "toonarrow serve" or "toonarrow install"); continuing without compression`);
-  extra.push(...codexProviderOverrides(resumed, up, base, codexApiKeyAuth(env)));
+  const extra = [...guidance.args, ...(session ? codexHookOverrides(session) : [])];
+  extra.push(...codexProviderOverrides(codexResumeProvider(args, env), true, base, codexApiKeyAuth(env)));
   return run(env.TOONARROW_CODEX_BIN ?? resolveClientBin('codex'), [...extra, ...args], env);
 }

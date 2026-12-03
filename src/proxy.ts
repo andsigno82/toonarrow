@@ -29,6 +29,8 @@ export interface ProxyOptions {
   memo?: SessionMemoStore;
   /** Savings recorded by the MCP Search tool; without it Search results are not counted. */
   mcpSavings?: McpSavingsIndex;
+  /** Checked per request; while true, requests and responses pass unchanged and nothing is recorded. */
+  isOff?: () => boolean;
   log?: (msg: string) => void;
 }
 
@@ -118,14 +120,38 @@ export function createProxyServer(opts: ProxyOptions): http.Server {
     sendProxyError(res, 404, 'route', `unknown toonarrow path: ${url.pathname}`);
   }
 
+  /**
+   * toonarrow off: the request streams to the upstream and the response back with the client's own headers (no
+   * identity encoding, no rewrite, memo, capture or ledger), so sessions opened before `toonarrow off` keep working.
+   */
+  function relayUnchanged(req: IncomingMessage, res: ServerResponse, upstream: string, target: URL): void {
+    const client = target.protocol === 'https:' ? https : http;
+    const upReq = client.request(target, { method: req.method, headers: forwardHeaders(req.headers), agent: target.protocol === 'https:' ? agents.https : agents.http });
+    upReq.on('response', (upRes) => {
+      res.writeHead(upRes.statusCode ?? 502, forwardHeaders(upRes.headers));
+      upRes.pipe(res);
+      upRes.on('error', (err) => res.destroy(err));
+    });
+    upReq.on('error', (err) => {
+      if (!res.headersSent) sendProxyError(res, 502, 'upstream', `upstream ${upstream} unreachable: ${err.message}`);
+      else res.destroy(err);
+    });
+    res.on('close', () => {
+      if (!res.writableFinished) upReq.destroy();
+    });
+    req.pipe(upReq);
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const rawUrl = req.url ?? '/';
-    if (rawUrl === '/_toonarrow/health') return sendJson(res, 200, { ok: true, version: VERSION, pid: process.pid, features: FEATURES });
+    // `off` lets shims and launchers start new sessions without toonarrow while open ones keep using the proxy.
+    if (rawUrl === '/_toonarrow/health') return sendJson(res, 200, { ok: true, version: VERSION, pid: process.pid, features: FEATURES, off: opts.isOff?.() ?? false });
     if (rawUrl.startsWith('/_toonarrow')) return serveDashboard(rawUrl, res);
 
     const resolved = resolveTarget(opts.config, rawUrl);
     if (!resolved) return sendProxyError(res, 404, 'route', `unknown upstream in path: ${rawUrl.split('?')[0]}`);
     const { upstream, target } = resolved;
+    if (opts.isOff?.()) return relayUnchanged(req, res, upstream, target);
 
     const started = performance.now();
     const original = await readBody(req);
@@ -256,7 +282,7 @@ export function createProxyServer(opts: ProxyOptions): http.Server {
   });
 
   // WebSocket upgrades: only the Responses API (Codex) is relayed; anything else is told to use HTTPS.
-  const socketContext = { config: opts.config, ledger: opts.ledger, memo: opts.memo, keepSkills, capture, log };
+  const socketContext = { config: opts.config, ledger: opts.ledger, memo: opts.memo, keepSkills, capture, isOff: opts.isOff, log };
   server.on('upgrade', (req: IncomingMessage, socket, head: Buffer) => {
     socket.on('error', (err) => log(`websocket client socket: ${err.message}`));
     const rawUrl = req.url ?? '/';

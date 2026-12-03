@@ -35,6 +35,14 @@ export const LOG_DIR = join(HOME_DIR, 'logs');
 export const RUNTIME_PATH = join(HOME_DIR, 'runtime.json');
 /** Search savings recorded by the MCP server and read by the proxy (src/mcp-savings.ts). */
 export const MCP_SAVINGS_DIR = join(HOME_DIR, 'mcp-savings');
+/** Present while toonarrow is off (`toonarrow off`, Fermat-style vanilla mode). */
+export const OFF_FILE = 'off';
+
+/**
+ * True while toonarrow is off: new sessions start without it, the proxy relays bytes unchanged and the hooks allow
+ * native tools again. One stat, so every request and hook call can check it.
+ */
+export const isOff = (home: string = HOME_DIR): boolean => existsSync(join(home, OFF_FILE));
 
 export const DEFAULT_CONFIG: Config = {
   host: '127.0.0.1',

@@ -30,6 +30,8 @@ let proxyUrl: string;
 let ledgerDir: string;
 let captureDir: string;
 let lastSeen: Seen;
+/** `toonarrow off` as the proxy sees it, per request. */
+let off = false;
 
 const listen = (s: http.Server): Promise<number> =>
   new Promise((resolve) => s.listen(0, '127.0.0.1', () => resolve((s.address() as AddressInfo).port)));
@@ -71,7 +73,7 @@ before(async () => {
   ledgerDir = mkdtempSync(join(tmpdir(), 'toonarrow-ledger-'));
   captureDir = mkdtempSync(join(tmpdir(), 'toonarrow-capture-'));
   const config: Config = { ...DEFAULT_CONFIG, capture: 'meta', compress: { bash: true, skills: true, keepSkills: ['code'] }, upstreams: { fake: `http://127.0.0.1:${upPort}/base`, dead: 'http://127.0.0.1:1' } };
-  proxy = createProxyServer({ config, ledger: new Ledger(ledgerDir), captureDir });
+  proxy = createProxyServer({ config, ledger: new Ledger(ledgerDir), captureDir, isOff: () => off });
   proxyUrl = `http://127.0.0.1:${await listen(proxy)}`;
 });
 
@@ -134,6 +136,34 @@ test('compresses Bash tool results before forwarding and records the saving', as
   const entry = (await ledgerEntries()).reverse().find((e) => e.compression);
   assert.ok(entry?.compression);
   assert.equal(entry.compression.bashBlocks, 1);
+});
+
+test('toonarrow off: request and response pass byte for byte, nothing recorded; on again: rewritten as before', async () => {
+  const ls = ['total 1', ...Array.from({ length: 30 }, (_, i) => `-rw-r--r--@  1 andrea  staff  ${1000 + i} 24 set 09:10 file-${i}.ts`)].join('\n');
+  const reqBody = JSON.stringify({
+    model: 'claude-x',
+    stream: true,
+    messages: [
+      { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls -la' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: ls }] },
+    ],
+  });
+  const send = () => fetch(`${proxyUrl}/fake/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', 'accept-encoding': 'gzip, br' }, body: reqBody });
+  const before = (await ledgerEntries()).length;
+  off = true;
+  try {
+    const health = (await (await fetch(`${proxyUrl}/_toonarrow/health`)).json()) as { off: boolean };
+    assert.equal(health.off, true);
+    const res = await send();
+    assert.equal(await res.text(), ANTHROPIC_SSE);
+    assert.equal(lastSeen.body, reqBody);
+    assert.equal(lastSeen.headers['accept-encoding'], 'gzip, br', 'the client encoding is kept');
+    assert.equal((await ledgerEntries()).length, before);
+  } finally {
+    off = false;
+  }
+  await (await send()).text();
+  assert.ok(JSON.parse(lastSeen.body).messages[1].content[0].content.includes('[toonarrow ls-long:'));
 });
 
 test('lists unused skills by id only and records the saving', async () => {

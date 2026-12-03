@@ -70,6 +70,18 @@ test('shim chain with a cmux-like wrapper never loops, proxy off: plain passthro
   }
 });
 
+test('shim with the proxy answering off: plain passthrough, no flags and no tool gate', async () => {
+  const health = createServer((_, res) => res.end(JSON.stringify({ ok: true, features: ['via'], off: true })));
+  await new Promise<void>((r) => health.listen(0, '127.0.0.1', r));
+  try {
+    const r = await shimChain('wrapper-after-shims', (health.address() as AddressInfo).port);
+    assert.equal(r.timedOut, false);
+    assert.match(r.stdout.trim(), /^real +--version$/, r.stderr);
+  } finally {
+    health.close();
+  }
+});
+
 test('shim chain with a cmux-like wrapper never loops, proxy on: launcher flags reach the client once', async () => {
   const health = createServer((_, res) => res.end(JSON.stringify({ ok: true, features: ['via'] })));
   await new Promise<void>((r) => health.listen(0, '127.0.0.1', r));
@@ -79,7 +91,7 @@ test('shim chain with a cmux-like wrapper never loops, proxy on: launcher flags 
       const r = await shimChain(order, port);
       assert.equal(r.timedOut, false, `${order}: loop`);
       const out = r.stdout.trim();
-      assert.match(out, /^real 1 --mcp-config \S+ --settings \S+ --append-system-prompt-file \S+ --version$/, `${order}: ${out} ${r.stderr}`);
+      assert.match(out, /^real 1 --disallowedTools Read Grep Glob Edit Write NotebookEdit --mcp-config \S+ --settings \S+ --append-system-prompt-file \S+ --version$/, `${order}: ${out} ${r.stderr}`);
     }
   } finally {
     health.close();
