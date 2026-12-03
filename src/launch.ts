@@ -10,6 +10,7 @@ import { splitChain, splitPipe, stripRedirections } from './compress/shell/commo
 import { BRIEF_GUIDANCE, fileToolGuidance } from './guidance.ts';
 import { MAX_FILE_BYTES, expand, isBinary, splitRange } from './mcp/files.ts';
 import { currentPlatform } from './platform/index.ts';
+import { codexSessionDir, removeCodexSessionDir } from './session-share.ts';
 import { type SearchCall, searchCommand, shellExpands, shellQuote, shellRead } from './shell-read.ts';
 
 // Sibling of this module: cli.ts when run from source, cli.js in the npm build.
@@ -688,9 +689,15 @@ const CODEX_TOOLS_NOTE =
  * configured one, so the configured text comes first and toonarrow's sections follow; when it cannot be read
  * the guidance is left out rather than dropping the user's instructions.
  */
-export function codexGuidanceOverrides(tools: boolean, brief: boolean, own: { value?: string; unreadable?: string }, session?: string): { args: string[]; warning?: string } {
+export function codexGuidanceOverrides(
+  tools: boolean,
+  brief: boolean,
+  own: { value?: string; unreadable?: string },
+  session?: string,
+  shareDir?: string,
+): { args: string[]; warning?: string } {
   const toml = (s: string): string => JSON.stringify(s);
-  const mcp = [...NODE_ARGS, 'mcp', ...(session ? ['--session', session] : [])];
+  const mcp = [...NODE_ARGS, 'mcp', ...(session ? ['--session', session, ...(shareDir ? ['--share-dir', shareDir] : [])] : [])];
   // Codex starts MCP servers with a filtered environment that drops TOONARROW_HOME (verified on 0.172.0): the server
   // gets the launcher's home explicitly, so its session log and savings land where `toonarrow search` and the proxy look.
   const args = tools ? ['-c', `mcp_servers.toonarrow={command=${toml(process.execPath)},args=[${mcp.map(toml).join(',')}],env={TOONARROW_HOME=${toml(HOME_DIR)}}}`] : [];
@@ -706,9 +713,12 @@ const CODEX_HOOK_TIMEOUT_SEC = 30;
 /** Trust key of the first PreToolUse handler of the `-c` layer (Codex 0.172 hooks/src/engine/discovery.rs). */
 const CODEX_HOOK_STATE_KEY = '/<session-flags>/config.toml:pre_tool_use:0:0';
 
-/** The Codex PreToolUse hook command; a no-op once the cli file is gone (toonarrow uninstalled mid-session). */
-export const codexHookCommand = (session: string): string =>
-  `[ ! -f ${shellQuote(CLI_PATH)} ] || ${[process.execPath, ...NODE_ARGS, 'hook', 'codex', session].map(shellQuote).join(' ')}`;
+/**
+ * The Codex PreToolUse hook command; a no-op once the cli file is gone (toonarrow uninstalled mid-session). `shareDir`:
+ * the session's directory under the temporary directory (codexSessionDir), handed on to the rewritten commands.
+ */
+export const codexHookCommand = (session: string, shareDir?: string): string =>
+  `[ ! -f ${shellQuote(CLI_PATH)} ] || ${[process.execPath, ...NODE_ARGS, 'hook', 'codex', session, ...(shareDir ? [shareDir] : [])].map(shellQuote).join(' ')}`;
 
 /** JSON with object keys sorted at every level, as serde_json's sort_all_objects leaves it. */
 const sortedJson = (v: unknown): string =>
@@ -729,9 +739,9 @@ export function codexHookTrustHash(command: string, matcher: string = CODEX_HOOK
  * the user's config and no other hook is trusted. Verified on Codex 0.172.0: without the state the hook is skipped as
  * untrusted; `--dangerously-bypass-hook-trust` would also run every untrusted hook of the user's projects.
  */
-export function codexHookOverrides(session: string): string[] {
+export function codexHookOverrides(session: string, shareDir?: string): string[] {
   const toml = (s: string): string => JSON.stringify(s);
-  const command = codexHookCommand(session);
+  const command = codexHookCommand(session, shareDir);
   return [
     '-c',
     `hooks.PreToolUse=[{matcher=${toml(CODEX_HOOK_MATCHER)},hooks=[{type="command",command=${toml(command)},timeout=${CODEX_HOOK_TIMEOUT_SEC}}]}]`,
@@ -774,9 +784,10 @@ function codexRulesRestrict(cwd: string, env: NodeJS.ProcessEnv): boolean {
  * session of the launcher's MCP server. Codex 0.172 applies `updatedInput` only with `permissionDecision: allow`, then
  * still runs its own approval and sandbox checks on the new command (verified: a read-only sandbox still blocked its
  * writes); the model's history keeps its own command. Reads outside the working directory, commands Codex rules may
- * prompt for or forbid, and everything else run as typed. Inert while toonarrow is off.
+ * prompt for or forbid, and everything else run as typed. Inert while toonarrow is off. `shareDir`: where the
+ * session's state lives (codexSessionDir), a directory the sandboxed command can write; without it, SESSION_SHARE_DIR.
  */
-export async function codexPreToolUseHook(input: string, session: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+export async function codexPreToolUseHook(input: string, session: string, env: NodeJS.ProcessEnv = process.env, shareDir?: string): Promise<string> {
   if (isOff(env.TOONARROW_HOME ?? HOME_DIR) || !/^\d+$/.test(session)) return '';
   let toolInput: Record<string, unknown> = {};
   let cwd: string | undefined;
@@ -792,7 +803,14 @@ export async function codexPreToolUseHook(input: string, session: string, env: N
   if (!cwd || codexRulesRestrict(cwd, env)) return '';
   const searches = await insideReads(command, cwd, cwd);
   if (!searches) return '';
-  return rewrite({ ...toolInput, command: searchCommand(searches, [process.execPath, ...NODE_FLAGS], CLI_PATH, session) }, true);
+  const call = shareDir && isAbsolute(shareDir) ? codexSearchCommand(searches, session, shareDir) : searchCommand(searches, [process.execPath, ...NODE_FLAGS], CLI_PATH, session);
+  return rewrite({ ...toolInput, command: call }, true);
+}
+
+/** searchCommand with the session's directory: `node cli search --session <pid> --share-dir <dir> '<calls>'`. */
+function codexSearchCommand(searches: SearchCall[], session: string, shareDir: string): string {
+  const call = JSON.stringify(searches.length === 1 ? searches[0] : searches);
+  return [process.execPath, ...NODE_FLAGS, CLI_PATH, 'search', '--session', session, '--share-dir', shareDir, call].map(shellQuote).join(' ');
 }
 
 export async function launchCodex(argv: string[]): Promise<number> {
@@ -812,11 +830,17 @@ export async function launchCodex(argv: string[]): Promise<number> {
   // The MCP file tools are opt-in on Codex: its code mode defers MCP tools (not described to the model), and
   // for plain file reads Search returns no fewer bytes than cat.
   // With the file tools, shell file reads run as `toonarrow search` (codexPreToolUseHook), sharing the MCP server's
-  // session under the launcher's pid: it lives as long as Codex.
+  // session under the launcher's pid: it lives as long as Codex. The state lives in a directory of this run under the
+  // temporary directory, which Codex's workspace-write sandbox lets shell commands write (src/session-share.ts).
   const session = tools ? String(process.pid) : undefined;
-  const guidance = codexGuidanceOverrides(tools, brief, codexDeveloperInstructions(args, env), session);
+  const shareDir = session ? codexSessionDir(session) : undefined;
+  const guidance = codexGuidanceOverrides(tools, brief, codexDeveloperInstructions(args, env), session, shareDir);
   if (guidance.warning) console.error(guidance.warning);
-  const extra = [...guidance.args, ...(session ? codexHookOverrides(session) : [])];
+  const extra = [...guidance.args, ...(session ? codexHookOverrides(session, shareDir) : [])];
   extra.push(...codexProviderOverrides(codexResumeProvider(args, env), true, base, codexApiKeyAuth(env)));
-  return run(env.TOONARROW_CODEX_BIN ?? resolveClientBin('codex'), [...extra, ...args], env);
+  try {
+    return await run(env.TOONARROW_CODEX_BIN ?? resolveClientBin('codex'), [...extra, ...args], env);
+  } finally {
+    if (shareDir) removeCodexSessionDir(shareDir);
+  }
 }

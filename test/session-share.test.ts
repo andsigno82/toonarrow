@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { McpSavingsIndex, countMcpSavings } from '../src/mcp-savings.ts';
@@ -9,7 +9,7 @@ import { BASH_INLINE_CHARS, parseSearchCalls, runSearchCli } from '../src/mcp/cl
 import { edit } from '../src/mcp/edit.ts';
 import { CLI_OUTPUT_BUDGET, search } from '../src/mcp/search.ts';
 import { Session } from '../src/mcp/session.ts';
-import { SessionLog, cliSessionStore, serverSessionStore, sessionLogPath } from '../src/session-share.ts';
+import { SessionLog, cliSessionStore, codexSessionDir, removeCodexSessionDir, serverSessionStore, sessionLogPath } from '../src/session-share.ts';
 
 const deadPid = (): number => spawnSync('true').pid!;
 
@@ -135,4 +135,50 @@ test('a toonarrow search run stays within the CLI budget across its calls; only 
   assert.equal(await search({ patterns: [`big.ts#1-${next - 1}`] }, server, root), `big.ts#1-${next - 1}: [unchanged since your last read]`);
   assert.match(await search({ patterns: [`big.ts#${next}-400`] }, server, root), new RegExp(`\\n${next}\\tline ${next} `), 'the rest is served');
   assert.ok(server.seenHash(join(root, 'big.ts')));
+});
+
+test('codex session directory: private, named after the launcher, stale ones of dead launchers pruned', () => {
+  const base = mkdtempSync(join(tmpdir(), 'toonarrow-tmp-'));
+  const dead = deadPid();
+  mkdirSync(join(base, `toonarrow-session-${dead}-AbC123`));
+  writeFileSync(join(base, `toonarrow-session-${dead}-AbC123`, 'claude-1.jsonl'), '{}\n');
+  mkdirSync(join(base, `toonarrow-session-${process.pid}-xYz789`));
+  mkdirSync(join(base, `toonarrow-session-${dead}-other`));
+  const dir = codexSessionDir('4242', base)!;
+  assert.match(dir, new RegExp(`/toonarrow-session-4242-[A-Za-z0-9]{6}$`));
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assert.notEqual(codexSessionDir('4242', base), dir, 'a new directory per run: no state from an earlier launcher with the same pid');
+  const left = readdirSync(base);
+  assert.ok(!left.includes(`toonarrow-session-${dead}-AbC123`), 'launcher gone: deleted');
+  assert.ok(left.includes(`toonarrow-session-${process.pid}-xYz789`), 'launcher alive: kept');
+  assert.ok(left.includes(`toonarrow-session-${dead}-other`), 'not a session directory name: kept');
+  assert.throws(() => codexSessionDir('../x', base), /invalid session key/);
+  assert.equal(codexSessionDir('1', join(base, 'missing')), undefined);
+  removeCodexSessionDir(dir);
+  assert.equal(existsSync(dir), false);
+  removeCodexSessionDir(join(base, `toonarrow-session-${dead}-other`));
+  assert.equal(existsSync(join(base, `toonarrow-session-${dead}-other`)), true, 'only directories made by codexSessionDir');
+});
+
+test('toonarrow search --share-dir: the log of the session directory, shared both ways with the MCP server there', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'toonarrow-cli-'));
+  const home = join(root, 'home-share');
+  const dir = codexSessionDir('91', root)!;
+  writeFileSync(join(root, 'a.ts'), 'const a = 1;\n');
+  const server = new Session(serverSessionStore(dir, '91'));
+  const o = { cwd: '/', shareDir: home, savingsDir: join(root, 'saved') };
+  const call = JSON.stringify({ patterns: ['a.ts'], path: root });
+  const first = await runSearchCli(['--session', '91', '--share-dir', dir, call], o);
+  assert.equal(first.code, 0);
+  assert.equal(existsSync(home), false, 'the default directory is not used');
+  const edited = await edit([{ file_path: join(root, 'a.ts'), old_string: 'const a = 1;', new_string: 'const a = 2;' }], server, root);
+  assert.equal(edited.isError, false, 'a shell read counts as read for Edit');
+  const again = await runSearchCli(['--session', '91', '--share-dir', dir, call], o);
+  assert.doesNotMatch(again.text, /\[unchanged/, 'the file changed');
+  const third = await runSearchCli(['--session', '91', '--share-dir', dir, call], o);
+  assert.match(third.text, /\[unchanged since your last read\]/, 'second shell read of the same view: stub');
+  assert.match(await search({ patterns: ['a.ts'] }, server, root), /\[unchanged since your last read\]/, 'and the MCP server sees it');
+  assert.equal((await runSearchCli(['--session', '91', '--share-dir', 'rel', call], o)).code, 2);
+  assert.equal((await runSearchCli(['--session', '91', '--share-dir'], o)).code, 2);
+  assert.equal((await runSearchCli(['--share-dir', dir, call], o)).code, 2, '--share-dir only after --session');
 });

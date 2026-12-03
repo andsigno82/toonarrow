@@ -1,5 +1,6 @@
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { HOME_DIR } from './config.ts';
 import type { SessionEvent, SessionStore } from './mcp/session.ts';
 
@@ -20,6 +21,12 @@ import type { SessionEvent, SessionStore } from './mcp/session.ts';
  * last line. `{"server":pid}` lines name the MCP server that owns the log; a log whose server is gone comes from an
  * earlier Claude Code process with the same pid, or from an MCP server since restarted, and starts over (replaced
  * atomically), like the in-memory state of a restarted server.
+ *
+ * Codex runs shell commands in its sandbox: under `workspace-write` (codex-cli 0.172, verified on macOS) a command
+ * writes only to its working directory, `$TMPDIR` and `/tmp`, not to `$HOME` or `$CODEX_HOME`. A Codex session's log
+ * therefore lives in a directory of its own under the temporary directory (codexSessionDir), which the launcher
+ * passes to the MCP server and to the hook: the sandbox is not widened, and the MCP server, not sandboxed, reads and
+ * writes it too. Claude Code and OpenCode run hooks and plugins without a sandbox and keep SESSION_SHARE_DIR.
  */
 export const SESSION_SHARE_DIR = join(HOME_DIR, 'mcp-sessions');
 
@@ -166,4 +173,41 @@ export function cliSessionStore(dir: string, key: string): SessionLog {
     // Unshared.
   }
   return new SessionLog(path);
+}
+
+/** Name of a Codex session directory: the launcher pid, then mkdtemp's random suffix. */
+const CODEX_DIR = /^toonarrow-session-(\d+)-[A-Za-z0-9]{6}$/;
+
+/**
+ * A new private directory (mode 0700, random name) for the shared state of the Codex session keyed by `key`, under
+ * `base`: the temporary directory Codex's `workspace-write` sandbox leaves writable (it reads `$TMPDIR`, else `/tmp`;
+ * os.tmpdir() follows the same variable). Directories of launchers no longer running are deleted first; their pid
+ * is in the name. Undefined if it cannot be created: the session then uses SESSION_SHARE_DIR, unshared under a
+ * sandbox.
+ */
+export function codexSessionDir(key: string, base: string = tmpdir()): string | undefined {
+  if (!/^\d+$/.test(key)) throw new Error(`invalid session key: ${key}`);
+  try {
+    for (const name of readdirSync(base)) {
+      const m = CODEX_DIR.exec(name);
+      if (m && !alive(Number(m[1]))) rmSync(join(base, name), { recursive: true, force: true });
+    }
+  } catch {
+    // Another user's directory, or no listing: left alone.
+  }
+  try {
+    return mkdtempSync(join(base, `toonarrow-session-${key}-`));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Deletes a directory made by codexSessionDir when its session ends; anything else is left alone. */
+export function removeCodexSessionDir(dir: string): void {
+  if (!CODEX_DIR.test(basename(dir))) return;
+  try {
+    rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // Pruned by the next launcher.
+  }
 }

@@ -68,7 +68,7 @@ client (Claude Code / Codex / OpenCode / Kora)
 | `src/launch.ts`, `src/codex-config.ts` | client launchers, shims, the Claude Code and Codex `PreToolUse` hooks, the OpenCode shell rewrite; the `developer_instructions` a Codex run would use (TOML string reader) |
 | `src/opencode-plugin/` | OpenCode 2.x plugin loaded by `toonarrow opencode --toonarrow-tools`: passes each `shell` call and the agent's permission rules to `toonarrow hook opencode`, replaces the command when told to |
 | `src/shell-read.ts` | shell commands that only read files (`cat`, `head`, `sed -n` ranges, `grep`/`rg`, `find -name`, alone or chained), the Search calls that serve them and the `toonarrow search` command the hooks substitute |
-| `src/session-share.ts` | Session state (files seen for Edit's read-gate, views returned for `[unchanged]` stubs) shared by the MCP server and `toonarrow search` of one agent session: append-only log keyed by a pid (Claude Code's, or the `toonarrow codex`/`opencode` launcher's) |
+| `src/session-share.ts` | Session state (files seen for Edit's read-gate, views returned for `[unchanged]` stubs) shared by the MCP server and `toonarrow search` of one agent session: append-only log keyed by a pid (Claude Code's, or the `toonarrow codex`/`opencode` launcher's); Codex sessions keep it in a directory under `$TMPDIR` (see Shared session state) |
 | `src/mcp-savings.ts` | Search savings: recorded by the MCP server under the hash of each result, looked up by the proxy in every request that carries it |
 | `src/platform/` | what differs per OS: background service, `toonarrow` wrapper, shim scripts, shell rc block, opening a URL, executable lookup; macOS in `darwin.ts` (launchd), Linux in `linux.ts` (`systemd --user`), other systems not supported yet |
 | `src/mcp/*` | MCP stdio server with `Search` and `Edit` (multi-file reads, folded grep, tree-sitter outlines, `#symbol` addressing, read-gate, post-edit syntax check); `cli-search.ts`: `toonarrow search`, the same Search from the command line |
@@ -251,8 +251,15 @@ exception is resuming a Codex session recorded under toonarrow 0.1.x's custom pr
   `--toonarrow-tools` (Codex code mode defers MCP tools: they are on the `tools` object and in `ALL_TOOLS` but not
   described to the model, so the launcher then also tells it to call `tools.mcp__toonarrow__Search`/`Edit`).
   A `developer_instructions` override replaces the configured value, so the launcher reads the one the run would use
-  (profile from `-p`, nearest project `.codex/config.toml`, `$CODEX_HOME/config.toml`) and appends toonarrow's
-  guidance after it; a value that is not a plain TOML string disables the guidance instead of being dropped.
+  and appends toonarrow's guidance after it; a value that is not a plain TOML string disables the guidance instead of
+  being dropped. Codex's layers, highest first (loader of 0.172, checked request by request against a scripted
+  Responses API server): project `.codex/config.toml` from the `cwd` (or `-C`/`--cd`) up to the project root (nearest
+  `project_root_markers`, default `.git` with a HEAD), each only when its directory, the project root or the
+  repository root (a linked worktree's main checkout) is `trust_level = "trusted"` in `[projects."<path>"]` (untrusted
+  layers are ignored, never promoted to the `-c` value); the profile layer `$CODEX_HOME/<name>.config.toml` of
+  `-p`/`--profile` (0.134+; `--profile-v2` on 0.131-0.133); `$CODEX_HOME/config.toml`; the system config.
+  `--ignore-user-config` drops the user and profile layers. A legacy `[profiles.<name>]` table is never a source:
+  Codex never read `developer_instructions` from it, and from 0.134 `-p <name>` refuses to start while it exists.
   `openai_base_url` is Codex's documented seam for pointing the built-in `openai` provider at a proxy (`openai` is
   a reserved provider id: `[model_providers.openai]` cannot be overridden). Codex records the provider id in each
   session and refuses `resume`/`fork` on a mismatch (`modelProviderMismatch`); keeping `openai` means sessions made
@@ -276,11 +283,11 @@ exception is resuming a Codex session recorded under toonarrow 0.1.x's custom pr
   file Search skips. Left as typed: everything else, and every command while a `.rules` file of `$CODEX_HOME/rules`
   or of a `.codex/rules` directory from the `cwd` up holds a `prompt` or `forbidden` decision (the rules would judge
   `toonarrow search` instead of the read). The MCP server (`mcp --session <launcher pid>`) and the rewritten command
-  share the session log under the launcher's pid, which lives as long as Codex; Codex starts MCP servers with a
-  filtered environment that drops `TOONARROW_HOME`, so the server gets it in `mcp_servers.toonarrow.env`. Under
-  Codex's sandbox (`read-only`, `workspace-write`) the rewritten command cannot write `~/.toonarrow`: what the MCP
-  server recorded still answers `[unchanged]` in shell reads, but shell reads are not recorded for Edit or later
-  stubs, and their savings are not counted. Verified on codex-cli 0.172.0 with a scripted Responses API server.
+  share the session log under the launcher's pid, which lives as long as Codex, in a directory of the run under
+  `$TMPDIR` that the launcher passes to both (`--share-dir`; see Shared session state): the rewritten command runs
+  in Codex's sandbox, which does not let it write `~/.toonarrow`. Codex starts MCP servers with a filtered environment that drops
+  `TOONARROW_HOME`, so the server gets it in `mcp_servers.toonarrow.env`. Verified on codex-cli 0.172.0 with a
+  scripted Responses API server.
 - OpenCode 2.x: `opencode --standalone` with `OPENCODE_CONFIG_CONTENT` (provider base URLs, instructions file;
   `--toonarrow-tools` swaps native file tools for the MCP ones). The shared background service never sees the
   client's environment, hence the private server.
@@ -314,6 +321,42 @@ The short-answer rule can be left out with `--toonarrow-no-brief` (Claude Code k
 Turning it off or on in the middle of a session changes the bytes of blocks already sent (compressed before, raw
 after, or the other way round), so the provider's cached prefix breaks once at the switch.
 
+## Shared session state
+
+The MCP server and the `toonarrow search` commands a client hook substitutes for shell file reads share one session
+state (`src/session-share.ts`): files seen with their hash (Edit's read-gate) and views returned (`[unchanged]`
+stubs). It is an append-only JSONL log, one event per line written with a single append, so parallel processes lose
+no event and a reader skips a partial last line; `{"server":pid}` lines name the MCP server that owns it, and a log
+whose server is gone (pid reused, server restarted) starts over, replaced atomically.
+
+| Client | Key | Directory | Sandbox of the rewritten command |
+|---|---|---|---|
+| Claude Code | its pid (`CLAUDE_PID`, the MCP server's parent) | `~/.toonarrow/mcp-sessions/` | none |
+| OpenCode | launcher pid | `~/.toonarrow/mcp-sessions/` | none |
+| Codex | launcher pid | `$TMPDIR/toonarrow-session-<pid>-XXXXXX/` | `workspace-write` by default |
+
+Codex runs shell commands, rewritten ones included, in its sandbox. Under `workspace-write` (codex-cli 0.172 on
+macOS, probed from a sandboxed command) the writable paths are the working directory, `$TMPDIR` and `/tmp`; the
+command cannot write `$HOME`, `$CODEX_HOME` or the project's `.git`. `toonarrow codex --toonarrow-tools` therefore
+creates a private directory for the run under the temporary directory (`mkdtemp`, mode 0700, launcher pid in the
+name) and passes it explicitly to the MCP server (`mcp --session <pid> --share-dir <dir>`) and to the hook, which
+hands it to the rewritten command (`search --session <pid> --share-dir <dir>`). Codex derives that writable root
+from the same `$TMPDIR` the launcher sees (else `/tmp`, like `os.tmpdir()`); the MCP server is not sandboxed and
+reads and writes the directory as well. The user's sandbox is not widened: no `writable_roots`, no change of
+`sandbox_mode`. A new directory per run means a pid reused by a later launcher never sees earlier state. The
+launcher deletes the directory when Codex exits, and deletes those of launchers no longer running when it starts.
+Where the directory is not writable (`read-only`, or `workspace-write` with `exclude_tmpdir_env_var = true`; both
+verified) the rewritten command still prints Search's output, but its reads stay unshared (fail-soft).
+
+Savings of the rewritten Codex commands are not counted: the proxy looks up Search savings only in Search results
+and Claude Code Bash results, and Codex wraps `exec_command` output with its own header (`Chunk ID`, `Wall time`,
+`Output:`), so a record written by the command would match nothing.
+
+Verified end to end on codex-cli 0.172.0 (`codex exec -s workspace-write`, code mode, scripted Responses API server,
+`TOONARROW_HOME` outside the writable roots): a shell read lets `mcp__toonarrow__Edit` through the read-gate, a
+second shell read of the same view returns `[unchanged since your last read]`, and the MCP Search stubs a view the
+shell showed; with the log under `TOONARROW_HOME` the same run got `not_in_session` from Edit.
+
 ## Provider quirks
 
 - ChatGPT backend (`chatgpt.com/backend-api/codex`): no `content-type` on responses, and Codex closes the connection
@@ -335,5 +378,6 @@ after, or the other way round), so the provider's cached prefix breaks once at t
 `~/.toonarrow/`: `config.json`, `usage/` (ledger), `sessions/` (per-session memo of compression decisions: one
 private JSONL file per session, deleted after 14 days without use, capped at 32 MB each), `mcp-savings/` (Search
 savings by result hash, one file per day, kept 14 days), `mcp-sessions/` (session state shared by the MCP server and
-`toonarrow search`, keyed by the Claude Code or launcher pid, kept 2 days), `capture/` (only with
+`toonarrow search`, keyed by the Claude Code or launcher pid, kept 2 days; Codex sessions use a directory under
+`$TMPDIR` instead, deleted when the session ends), `capture/` (only with
 `capture` on), `logs/`, `bin/` (shims), `runtime.json`. Nothing leaves the machine except the proxied requests themselves: no account, no telemetry.

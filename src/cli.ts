@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CAPTURE_DIR, CONFIG_PATH, HOME_DIR, LEDGER_DIR, LOG_DIR, MCP_SAVINGS_DIR, OFF_FILE, RUNTIME_PATH, SESSIONS_DIR, initConfig, isOff, loadConfig, setCompressConfig } from './config.ts';
 import { McpSavingsIndex } from './mcp-savings.ts';
@@ -232,11 +232,13 @@ async function main(argv: string[]): Promise<void> {
     case 'mcp': {
       // Loaded lazily: the proxy daemon never needs the MCP SDK or tree-sitter. --claude-session: the server of a
       // `toonarrow claude` session shares its state with the `toonarrow search` runs of its Claude Code process (the
-      // parent, src/session-share.ts); --session KEY: the same under the pid of a `toonarrow codex`/`opencode` launcher.
+      // parent, src/session-share.ts); --session KEY: the same under the pid of a `toonarrow codex`/`opencode` launcher,
+      // in the directory of --share-dir DIR when given (Codex: one its sandboxed shell commands can write).
       const { runMcpServer } = await import('./mcp/server.ts');
       const { SESSION_SHARE_DIR, serverSessionStore } = await import('./session-share.ts');
       const key = args[0] === '--claude-session' ? String(process.ppid) : args[0] === '--session' && /^\d+$/.test(args[1] ?? '') ? args[1]! : undefined;
-      const store = key ? serverSessionStore(SESSION_SHARE_DIR, key) : undefined;
+      const shareDir = args[0] === '--session' && args[2] === '--share-dir' && isAbsolute(args[3] ?? '') ? args[3]! : SESSION_SHARE_DIR;
+      const store = key ? serverSessionStore(shareDir, key) : undefined;
       return runMcpServer(process.cwd(), MCP_SAVINGS_DIR, store);
     }
     case 'search': {
@@ -259,7 +261,7 @@ async function main(argv: string[]): Promise<void> {
       const chunks: Buffer[] = [];
       for await (const c of process.stdin) chunks.push(c as Buffer);
       const input = Buffer.concat(chunks).toString('utf8');
-      const out = args[0] === 'pretooluse' ? await preToolUseHook(input) : args[0] === 'codex' ? await codexPreToolUseHook(input, args[1] ?? '') : subagentStartHook();
+      const out = args[0] === 'pretooluse' ? await preToolUseHook(input) : args[0] === 'codex' ? await codexPreToolUseHook(input, args[1] ?? '', process.env, args[2]) : subagentStartHook();
       if (out) process.stdout.write(out);
       return;
     }

@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path';
 import { recordSaving } from '../mcp-savings.ts';
 import { cliSessionStore } from '../session-share.ts';
 import { Budget, CLI_OUTPUT_BUDGET, normalizePatterns, search } from './search.ts';
@@ -84,19 +85,26 @@ export interface SearchCliOptions {
 }
 
 /**
- * `toonarrow search [--session <pid>] '<json>'`: runs Search calls as the MCP tool does and returns the text it
- * would return, the outputs of several calls separated by a blank line. Exit code 1 when a call answers `error:`.
- * With --session the state is shared with the MCP server of that session, keyed by the Claude Code pid or the launcher pid (src/session-share.ts).
+ * `toonarrow search [--session <pid> [--share-dir <dir>]] '<json>'`: runs Search calls as the MCP tool does and returns
+ * the text it would return, the outputs of several calls separated by a blank line. Exit code 1 when a call answers
+ * `error:`. With --session the state is shared with the MCP server of that session, keyed by the Claude Code pid or
+ * the launcher pid (src/session-share.ts), in --share-dir when the launcher gave one (Codex: a directory its sandbox
+ * lets the command write).
  */
 export async function runSearchCli(args: string[], o: SearchCliOptions): Promise<{ text: string; code: number }> {
   let session: string | undefined;
-  const rest = [...args];
+  let shareDir: string | undefined;
+  let rest = args;
   if (rest[0] === '--session') {
     session = rest[1];
-    rest.splice(0, 2);
+    rest = rest.slice(2);
+    if (rest[0] === '--share-dir') {
+      shareDir = rest[1] ?? '';
+      rest = rest.slice(2);
+    }
   }
-  if (rest.length !== 1 || (session !== undefined && !/^\d+$/.test(session))) {
-    return { text: "usage: toonarrow search [--session <pid>] '<json Search call or list of calls>'", code: 2 };
+  if (rest.length !== 1 || (session !== undefined && !/^\d+$/.test(session)) || (shareDir !== undefined && !isAbsolute(shareDir))) {
+    return { text: "usage: toonarrow search [--session <pid> [--share-dir <dir>]] '<json Search call or list of calls>'", code: 2 };
   }
   let calls: SearchParams[];
   try {
@@ -104,7 +112,7 @@ export async function runSearchCli(args: string[], o: SearchCliOptions): Promise
   } catch (e) {
     return { text: `error: invalid search call: ${(e as Error).message}`, code: 1 };
   }
-  const store = session ? new PendingStore(cliSessionStore(o.shareDir, session)) : undefined;
+  const store = session ? new PendingStore(cliSessionStore(shareDir ?? o.shareDir, session)) : undefined;
   const s = new Session(store);
   const savings = { chars: 0 };
   // One budget for the whole output, separators included: Claude Code shows the model one Bash result. Each call keeps

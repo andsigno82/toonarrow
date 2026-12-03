@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -111,6 +111,29 @@ test('codex overrides: the hook and its trust in the -c layer, MCP server keyed 
   assert.match(codexGuidanceOverrides(true, false, {}).args[1]!, /,"mcp"\],env=/, 'no key, no shared session');
 });
 
+test('codex hook with the session directory: the rewritten command shares the state there, second pass unchanged', async () => {
+  const { cwd } = project();
+  const share = mkdtempSync(join(tmpdir(), 'toonarrow-share-dir-'));
+  const once = await codexPreToolUseHook(codexEvent('cat src/a.ts', cwd), '4242', codexEnv, share);
+  assert.equal(once, await codexPreToolUseHook(codexEvent('cat src/a.ts', cwd), '4242', codexEnv, share), 'same bytes every time');
+  const command = JSON.parse(once).hookSpecificOutput.updatedInput.command as string;
+  assert.ok(command.includes(` 'search' '--session' '4242' '--share-dir' '${share}' '{"patterns":["src/a.ts"]`), command);
+  assert.equal(await codexPreToolUseHook(codexEvent(command, cwd), '4242', codexEnv, share), '', 'second pass: the rewritten command runs as it is');
+  assert.match(JSON.parse(await codexPreToolUseHook(codexEvent('cat src/a.ts', cwd), '4242', codexEnv, 'rel/dir')).hookSpecificOutput.updatedInput.command, /'--session' '4242' '\{/, 'a relative directory is ignored');
+  const home = mkdtempSync(join(tmpdir(), 'toonarrow-home-'));
+  const r = spawnSync('zsh', ['-c', command], { cwd, env: { ...process.env, TOONARROW_HOME: home }, encoding: 'utf8' });
+  if (!r.error) {
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(readdirSync(share), ['claude-4242.jsonl']);
+    assert.equal(existsSync(join(home, 'mcp-sessions')), false, 'nothing under the home a sandboxed command cannot write');
+  }
+  const args = codexHookOverrides('4242', share);
+  assert.deepEqual(args, codexHookOverrides('4242', share));
+  assert.ok(codexHookCommand('4242', share).endsWith(` 'hook' 'codex' '4242' '${share}'`));
+  assert.ok(args[3]!.includes(codexHookTrustHash(codexHookCommand('4242', share))), 'trusted under the command it runs');
+  assert.ok(codexGuidanceOverrides(true, false, {}, '4242', share).args[1]!.includes(`,"mcp","--session","4242","--share-dir",${JSON.stringify(share)}],env=`));
+});
+
 test('codex hook through the cli: stdin event, JSON out', () => {
   const { cwd } = project();
   const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', CLI, 'hook', 'codex', '77'], {
@@ -120,6 +143,14 @@ test('codex hook through the cli: stdin event, JSON out', () => {
   });
   assert.equal(r.status, 0, r.stderr);
   assert.match(JSON.parse(r.stdout).hookSpecificOutput.updatedInput.command, /'--session' '77' '\{"patterns":\["src\/a.ts#1-1"\]/);
+  const share = mkdtempSync(join(tmpdir(), 'toonarrow-share-dir-'));
+  const withDir = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', CLI, 'hook', 'codex', '77', share], {
+    input: codexEvent('head -n 1 src/a.ts', cwd),
+    env: { ...process.env, ...codexEnv },
+    encoding: 'utf8',
+  });
+  assert.equal(withDir.status, 0, withDir.stderr);
+  assert.ok(JSON.parse(withDir.stdout).hookSpecificOutput.updatedInput.command.includes(`'--session' '77' '--share-dir' '${share}' '{"patterns":["src/a.ts#1-1"]`));
 });
 
 // The rules OpenCode 2.4.2 reported for its default `build` agent with no user config (ctx.agent.get).
