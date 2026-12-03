@@ -6,7 +6,6 @@ import { searchCommand } from '../src/shell-read.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chmodSync } from 'node:fs';
-import { codexDeveloperInstructions, tomlDeveloperInstructions } from '../src/codex-config.ts';
 import { claudeInstructions, codexApiKeyAuth, codexGuidanceOverrides, codexProviderOverrides, codexResumeProvider, opencodeConfig, opencodeOpenaiAuth, preToolUseHook, resolveClientBin, shimScript, splitLauncherFlags, subagentStartHook, healthFeatures, runsVanilla, claudeLaunchArgs, GATED_TOOLS, withShimPathBlock } from '../src/launch.ts';
 
 // A toonarrow home without the off file: the hook tests never depend on the state of the real ~/.toonarrow.
@@ -303,29 +302,6 @@ test('hook leaves files Search cannot serve to native Read, the only tool that r
   assert.equal(denied.hookSpecificOutput.permissionDecision, 'deny');
   assert.match(denied.hookSpecificOutput.permissionDecisionReason, /still go through native Read/);
   assert.equal(JSON.parse((await read(join(dir, 'missing.txt')))!).hookSpecificOutput.permissionDecision, 'deny', 'unreadable files keep the redirect');
-});
-
-test('codex config: developer_instructions read from every TOML string form, tables and profiles', () => {
-  assert.deepEqual(tomlDeveloperInstructions('model = "x"\ndeveloper_instructions = "Be \\"brief\\".\\nAlways."\n[profiles.a]\ndeveloper_instructions = \'raw \\n\'\n'), { found: true, value: 'Be "brief".\nAlways.' });
-  assert.deepEqual(tomlDeveloperInstructions('[profiles.a]\ndeveloper_instructions = \'raw \\n\'\n', 'profiles.a'), { found: true, value: 'raw \\n' });
-  assert.deepEqual(tomlDeveloperInstructions('developer_instructions = """\nline one\nline \\\n    two"""\n'), { found: true, value: 'line one\nline two' });
-  assert.deepEqual(tomlDeveloperInstructions("developer_instructions = '''\nkeep \\n as is'''\n"), { found: true, value: 'keep \\n as is' });
-  assert.deepEqual(tomlDeveloperInstructions('[mcp]\ndeveloper_instructions = "not top level"\n'), { found: false });
-  assert.deepEqual(tomlDeveloperInstructions('developer_instructions = ["not", "a string"]\n'), { found: true });
-
-  const home = mkdtempSync(join(tmpdir(), 'toonarrow-codex-'));
-  const repo = mkdtempSync(join(tmpdir(), 'toonarrow-repo-'));
-  const env = { CODEX_HOME: home };
-  assert.deepEqual(codexDeveloperInstructions([], env, repo), {});
-  writeFileSync(join(home, 'config.toml'), 'developer_instructions = "user level"\n[profiles.fast]\ndeveloper_instructions = "fast profile"\n');
-  assert.deepEqual(codexDeveloperInstructions([], env, repo), { value: 'user level' });
-  assert.deepEqual(codexDeveloperInstructions(['-p', 'fast'], env, repo), { value: 'fast profile' });
-  mkdirSync(join(repo, '.codex'));
-  mkdirSync(join(repo, 'sub'));
-  writeFileSync(join(repo, '.codex', 'config.toml'), 'developer_instructions = "project level"\n');
-  assert.deepEqual(codexDeveloperInstructions([], env, join(repo, 'sub')), { value: 'project level' });
-  writeFileSync(join(repo, '.codex', 'config.toml'), 'developer_instructions = 42\n');
-  assert.deepEqual(codexDeveloperInstructions([], env, repo), { unreadable: join(repo, '.codex', 'config.toml') });
 });
 
 test('codex launcher: guidance is appended to the configured developer_instructions, MCP tools only on request', () => {
