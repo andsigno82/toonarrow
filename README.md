@@ -10,7 +10,7 @@
 **The open-source, multi-CLI alternative to Fermat's Last Token.**
 
 toonarrow is a local proxy that cuts the tokens your coding agents send, by rewriting their context before it
-reaches the provider. It works with **Claude Code, Codex, OpenCode and [Kora](https://kora-ai.download)** (Desktop and CLI), runs entirely on your machine, needs
+reaches the provider. It works with **Claude Code, Codex, OpenCode, Gemini CLI and [Kora](https://kora-ai.download)** (Desktop and CLI), runs entirely on your machine, needs
 no account, and is Apache-2.0 licensed.
 
 > *"I have discovered a truly marvelous proof of this, which this margin is too narrow to contain."*
@@ -67,14 +67,14 @@ sessions before routing any traffic through it.
 
 ### What each client gets
 
-| | Claude Code | Codex | OpenCode | Kora Desktop / CLI |
-|---|---|---|---|---|
-| Shell output rules | `Bash` | code-mode `exec`, `exec_command`, `write_stdin` | `bash`/`shell` | `executeCommand` |
-| Search result rewrite | - | - | `grep` | `searchCode` |
-| Skill listing | - | regrouped (lossless), descriptions with `"skills": true` | with `"skills": true` | with `"skills": true` |
-| File tools (`Search`, `Edit`) | on (`toonarrow claude`) | `--toonarrow-tools` | `--toonarrow-tools` | - |
-| Short-answer rule | on | on | on | - |
-| Transport | HTTP | Responses WebSocket or HTTP | HTTP, Responses WebSocket with an OpenAI sign-in | HTTP, Responses WebSocket with the OpenAI provider |
+| | Claude Code | Codex | OpenCode | Gemini CLI | Kora Desktop / CLI |
+|---|---|---|---|---|---|
+| Shell output rules | `Bash` | code-mode `exec`, `exec_command`, `write_stdin` | `bash`/`shell` | `run_shell_command` | `executeCommand` |
+| Search result rewrite | - | - | `grep` | - | `searchCode` |
+| Skill listing | - | regrouped (lossless), descriptions with `"skills": true` | with `"skills": true` | - | with `"skills": true` |
+| File tools (`Search`, `Edit`) | on (`toonarrow claude`) | `--toonarrow-tools` | `--toonarrow-tools` | - | - |
+| Short-answer rule | on | on | on | - | - |
+| Transport | HTTP | Responses WebSocket or HTTP | HTTP, Responses WebSocket with an OpenAI sign-in | HTTP (API key or Google sign-in) | HTTP, Responses WebSocket with the OpenAI provider |
 
 ### Guarantees
 
@@ -92,7 +92,7 @@ same idea to every coding agent, in the open.
 |---|---|---|
 | Source | Open source (Apache-2.0) | Proprietary |
 | Account | None | Required |
-| Clients | Claude Code, Codex, OpenCode, Kora Desktop and CLI | Claude Code |
+| Clients | Claude Code, Codex, OpenCode, Gemini CLI, Kora Desktop and CLI | Claude Code |
 | Dashboard | Local, in tokens | Cloud |
 
 *Comparison based on public information as of October 2026. toonarrow is not affiliated with or endorsed by
@@ -117,10 +117,10 @@ node src/cli.ts install
 ```
 
 `install` starts the proxy as a background service on `127.0.0.1:48700` (launchd on macOS, `systemd --user` on
-Linux), adds the `toonarrow` command to `~/.local/bin`, and puts small shims for `claude`, `codex`, `opencode` and
-`kora` first in your PATH (a marked block in `~/.zshrc`, or on Linux in the rc file of your login shell: `~/.zshrc`,
+Linux), adds the `toonarrow` command to `~/.local/bin`, and puts small shims for `claude`, `codex`, `opencode`,
+`gemini` and `kora` first in your PATH (a marked block in `~/.zshrc`, or on Linux in the rc file of your login shell: `~/.zshrc`,
 `~/.bashrc`, otherwise `~/.profile`). Without a systemd user session (containers, WSL without systemd), run
-`toonarrow serve` in the background yourself. Open a new shell and keep typing `claude`, `codex`, `opencode` or `kora` as usual: toonarrow attaches
+`toonarrow serve` in the background yourself. Open a new shell and keep typing `claude`, `codex`, `opencode`, `gemini` or `kora` as usual: toonarrow attaches
 by itself.
 
 ## Use
@@ -142,6 +142,7 @@ toonarrow claude [args]                  # Search/Edit tools, native file tools 
 toonarrow opencode --toonarrow-tools     # also swap OpenCode's native file tools, shell file reads run as Search
 toonarrow codex --toonarrow-tools        # also offer Search/Edit to Codex, shell file reads run as Search
 toonarrow codex --toonarrow-no-brief     # without the short-answer rule
+toonarrow gemini [args]                  # Gemini CLI through the proxy (API key or Google sign-in)
 ```
 
 With the proxy stopped or toonarrow off, these commands start the client exactly as typed, without toonarrow.
@@ -157,6 +158,7 @@ configuration. `toonarrow env <client>` prints the exact lines for your port:
 | Claude Code (CLI and IDE extension) | `"env"` in `~/.claude/settings.json` | `"ANTHROPIC_BASE_URL": "http://127.0.0.1:48700/anthropic"` |
 | Codex (CLI and IDE extension) | `~/.codex/config.toml`, user level | `openai_base_url = "http://127.0.0.1:48700/chatgpt"` with ChatGPT sign-in, `".../openai/v1"` with an API key |
 | OpenCode | `provider.<id>.options.baseURL` in `opencode.json` | `http://127.0.0.1:48700/anthropic/v1`, `.../openai/v1` with an OpenAI API key, `.../chatgpt` with ChatGPT sign-in |
+| Gemini CLI | environment | `CODE_ASSIST_ENDPOINT=http://127.0.0.1:48700/codeassist` (Google sign-in), `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:48700/gemini` (API key) |
 | Kora CLI | environment | `KORA_LLM_PROXY=http://127.0.0.1:48700` |
 | Kora Desktop | *Settings > Smart Token Engine > Context proxy* | see [Kora](#kora) |
 
@@ -183,6 +185,14 @@ in plain `codex` or the IDE extension and the other way round.
   many bytes as `cat`, so the toonarrow MCP server is added only with `--toonarrow-tools`.
 - **Without the shim.** For the IDE extension and other non-shell starts, see
   [Clients started outside a shell](#clients-started-outside-a-shell).
+
+### Gemini CLI
+
+Keep typing `gemini`: the shim sets only environment variables, nothing in `~/.gemini` changes. With Google sign-in
+the requests go through `CODE_ASSIST_ENDPOINT`; with an API key through `GOOGLE_GEMINI_BASE_URL`. Sign-in itself
+always goes direct. toonarrow compresses the output of `run_shell_command` and records usage per session. The
+`Search`/`Edit` tools are not available: Gemini CLI 0.72 reads extra settings only from files owned by root, so MCP
+servers and hooks cannot be added for a single run. Vertex AI is not routed yet.
 
 ### Kora
 
