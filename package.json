@@ -43,6 +43,8 @@
     "test": "node --test 'test/**/*.test.ts'",
     "typecheck": "tsc --noEmit",
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "bump": "node scripts/bump.ts",
+    "release": "bash scripts/release.sh",
     "prepublishOnly": "npm run typecheck && npm test && npm run build"
   },
   "devDependencies": {

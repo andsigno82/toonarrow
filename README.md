@@ -256,6 +256,20 @@ npm run typecheck
 Every new transformation needs a test that applies it twice and gets the same bytes, and no change may make a client
 depend on toonarrow being up.
 
+### Releasing (maintainers)
+
+```bash
+npm run bump <major|minor|patch|x.y.z>      # package.json, package-lock.json and VERSION in src/proxy.ts, verified equal
+npm run release -- [<major|minor|patch|x.y.z>] [--dry-run]
+```
+
+`release` refuses a dirty tree or a branch other than the default one, bumps when given a version (otherwise it
+releases the version already bumped, which must be greater than the latest tag), runs `npm run typecheck`,
+`npm test`, `npm run build` and `npm publish --dry-run` (name, version, size, file count), then commits
+`chore: release X.Y.Z` (body drafted from the `feat`/`fix` commits since the previous tag, opened in `$EDITOR` when
+run from a terminal) and creates the lightweight tag `vX.Y.Z`. It never pushes or publishes: it prints the final
+commands, `git push origin main --tags` and `npm publish`. `--dry-run` runs the checks and changes nothing.
+
 ## Sponsor
 
 If toonarrow saves you tokens, you can support its development on [Ko-fi](https://ko-fi.com/andreasignorile).
