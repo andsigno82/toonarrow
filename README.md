@@ -246,6 +246,10 @@ npm run typecheck
 Every new transformation needs a test that applies it twice and gets the same bytes, and no change may make a client
 depend on toonarrow being up.
 
+## Sponsor
+
+If toonarrow saves you tokens, you can support its development on [Ko-fi](https://ko-fi.com/andreasignorile).
+
 ## License
 
 [Apache-2.0](LICENSE)

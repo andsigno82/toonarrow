@@ -4,6 +4,10 @@
   "description": "The open-source, multi-CLI alternative to Fermat's Last Token: a local context-compression proxy for Claude Code, Codex, OpenCode and Kora",
   "license": "Apache-2.0",
   "author": "Andrea <andsigno82@gmail.com>",
+  "funding": {
+    "type": "individual",
+    "url": "https://ko-fi.com/andreasignorile"
+  },
   "homepage": "https://andsigno82.github.io/toonarrow/",
   "repository": {
     "type": "git",
