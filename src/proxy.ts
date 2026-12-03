@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders, ServerResponse } from 'node:http';
 import type { Config } from './config.ts';
 import type { Ledger, LedgerEntry } from './ledger.ts';
-import { bodyShape, parseRequestJson, redactHeaders, requestMeta } from './meta.ts';
+import { SESSION_HEADER, bodyShape, parseRequestJson, redactHeaders, requestMeta } from './meta.ts';
 import { rewrote } from './compress/request.ts';
 import type { SessionMemoStore } from './session-memo.ts';
 import { DASHBOARD_HTML } from './dashboard.ts';
@@ -34,8 +34,9 @@ export interface ProxyOptions {
   log?: (msg: string) => void;
 }
 
-// Hop-by-hop headers (RFC 9110 §7.6.1) plus host, which is rewritten for the upstream.
-const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'host']);
+// Hop-by-hop headers (RFC 9110 §7.6.1) plus host, which is rewritten for the upstream, and toonarrow's own session
+// header (Gemini CLI launcher), which is meant for the proxy only.
+const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'host', SESSION_HEADER]);
 
 function forwardHeaders(headers: IncomingHttpHeaders): OutgoingHttpHeaders {
   const out: OutgoingHttpHeaders = {};
@@ -59,7 +60,7 @@ function sendJson(res: ServerResponse, status: number, body: unknown, headers: O
 }
 
 /** Routes this build serves, announced by /_toonarrow/health so clients can tell an older toonarrow apart. */
-export const FEATURES = ['via', 'responses-websocket'];
+export const FEATURES = ['via', 'responses-websocket', 'gemini'];
 
 function sendProxyError(res: ServerResponse, status: number, kind: ProxyErrorKind, message: string): void {
   sendJson(res, status, proxyError(message), { 'x-toonarrow-error': kind });
@@ -157,7 +158,7 @@ export function createProxyServer(opts: ProxyOptions): http.Server {
     const original = await readBody(req);
     const wire = detectWire(target.pathname);
     const json = wire === 'other' ? undefined : parseRequestJson(original, req.headers);
-    const meta = requestMeta(wire, req.headers, json);
+    const meta = requestMeta(wire, req.headers, json, target.pathname);
     const headers = forwardHeaders(req.headers);
 
     const fullCapture = opts.config.capture === 'full' && json ? structuredClone(json) : undefined;

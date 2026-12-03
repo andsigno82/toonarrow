@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOME_DIR, isOff, loadConfig } from './config.ts';
+import { SESSION_HEADER } from './meta.ts';
 import { codexDeveloperInstructions } from './codex-config.ts';
 import { splitChain, splitPipe, stripRedirections } from './compress/shell/common.ts';
 import { BRIEF_GUIDANCE, fileToolGuidance } from './guidance.ts';
@@ -183,7 +184,7 @@ export function subagentStartHook(env: NodeJS.ProcessEnv = process.env): string 
 
 /** Client shims written by `toonarrow install`; the directory goes first in PATH (Fermat-style `claude` shim). */
 export const SHIM_DIR = join(HOME_DIR, 'bin');
-export const SHIM_CLIENTS = ['claude', 'codex', 'opencode', 'kora'] as const;
+export const SHIM_CLIENTS = ['claude', 'codex', 'opencode', 'kora', 'gemini'] as const;
 /** Set to the client name once a shim ran, so a shim reached again in the same chain (cmux, Fermat) passes through. */
 export const SHIM_GUARD = 'TOONARROW_SHIM_ACTIVE';
 /** Second line of every shim script (platform/posix.ts): how a shim is recognised wherever it is installed. */
@@ -279,16 +280,23 @@ export async function launchShim(client: string, argv: string[]): Promise<number
       return launchOpencode(argv);
     case 'kora':
       return launchKora(argv);
+    case 'gemini':
+      return launchGemini(argv);
     default:
       throw new Error(`no toonarrow shim for ${client}`);
   }
 }
 
+/** Route a client needs from the proxy beyond the named upstreams every build has. */
+const REQUIRED_FEATURE: Record<string, string> = { kora: 'via', gemini: 'gemini' };
+
 /**
  * True when a shim or launcher must start the client as without toonarrow: no proxy answering, toonarrow off (the
- * proxy then answers like a missing one, see healthFeatures), or for Kora a build without the /_via/ route.
+ * proxy then answers like a missing one, see healthFeatures), or a build without the routes the client needs (Kora:
+ * /_via/; Gemini CLI: the gemini and codeassist upstreams).
  */
-export const runsVanilla = (client: string, features: string[] | undefined): boolean => !features || (client === 'kora' && !features.includes('via'));
+export const runsVanilla = (client: string, features: string[] | undefined): boolean =>
+  !features || (Object.hasOwn(REQUIRED_FEATURE, client) && !features.includes(REQUIRED_FEATURE[client]!));
 
 /** Routes announced by a `/_toonarrow/health` body; undefined when toonarrow is off, which new sessions treat as down. */
 export function healthFeatures(body: unknown): string[] | undefined {
@@ -564,6 +572,101 @@ export async function launchKora(argv: string[]): Promise<number> {
   const env = cleanEnv();
   env.KORA_LLM_PROXY = base;
   return run(env.TOONARROW_KORA_BIN ?? resolveClientBin('kora'), args, env);
+}
+
+/** Gemini CLI settings directory: `$GEMINI_CLI_HOME/.gemini`, else `~/.gemini` (Storage of Gemini CLI 0.72.0). */
+const geminiDir = (env: NodeJS.ProcessEnv): string => join(env.GEMINI_CLI_HOME || homedir(), '.gemini');
+
+/** Gemini reads settings.json as JSON with comments (strip-json-comments): comments outside strings are dropped. */
+export function stripJsonComments(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j;
+    } else if (c === '/' && text[i + 1] === '/') {
+      const nl = text.indexOf('\n', i);
+      i = (nl < 0 ? text.length : nl) - 1;
+    } else if (c === '/' && text[i + 1] === '*') {
+      const close = text.indexOf('*/', i + 2);
+      i = close < 0 ? text.length : close + 1;
+    } else out += c;
+  }
+  return out;
+}
+
+/**
+ * Gemini CLI auth type as 0.72.0 picks it before any credential is read: `security.auth.selectedType` of the user
+ * settings, else the environment (getAuthTypeFromEnv: GOOGLE_GENAI_USE_GCA, GOOGLE_GENAI_USE_VERTEXAI,
+ * GOOGLE_GEMINI_BASE_URL, GEMINI_API_KEY, Cloud Shell / compute ADC). Only that field is read; `.env` files Gemini
+ * also loads are not, so a key kept there is not seen (the run then just skips the API key route).
+ */
+export function geminiAuth(env: NodeJS.ProcessEnv = process.env): { type?: string; fromEnv: boolean } {
+  try {
+    const type = JSON.parse(stripJsonComments(readFileSync(join(geminiDir(env), 'settings.json'), 'utf8')))?.security?.auth?.selectedType;
+    if (typeof type === 'string' && type) return { type, fromEnv: false };
+  } catch {
+    // No or unreadable user settings: Gemini falls back to the environment as well.
+  }
+  if (env.GOOGLE_GENAI_USE_GCA === 'true') return { type: 'oauth-personal', fromEnv: true };
+  if (env.GOOGLE_GENAI_USE_VERTEXAI === 'true') return { type: 'vertex-ai', fromEnv: true };
+  if (env.GOOGLE_GEMINI_BASE_URL) return { type: 'gateway', fromEnv: true };
+  if (env.GEMINI_API_KEY) return { type: 'gemini-api-key', fromEnv: true };
+  if (env.CLOUD_SHELL === 'true' || env.GEMINI_CLI_USE_COMPUTE_ADC === 'true') return { type: 'compute-default-credentials', fromEnv: true };
+  return { fromEnv: true };
+}
+
+/**
+ * Variables `toonarrow gemini` adds (verified on Gemini CLI 0.72.0 against a scripted server):
+ * - `CODE_ASSIST_ENDPOINT=<proxy>/codeassist`: Google sign-in and compute credentials talk to Code Assist there; the
+ *   OAuth exchange itself goes straight to Google. Unused by the other auth types, so always set, unless the user
+ *   points it elsewhere.
+ * - `GOOGLE_GEMINI_BASE_URL=<proxy>/gemini` when the API key is the auth: chosen in the user settings, or only
+ *   present in the environment. A base URL the user set (a gateway) is left alone.
+ * - `GEMINI_CLI_AUTH_OVERRIDE=gemini-api-key` only with the key in the environment and no `selectedType`: there
+ *   Gemini's environment detection ranks the base URL above GEMINI_API_KEY and picks the `gateway` type, which
+ *   0.72.0 refuses ("Invalid auth method selected."). The override is an unofficial seam (Gemini's own relaunch
+ *   channel, removed from the environment after the first child starts); see documentation/architecture.md.
+ * - `GEMINI_CLI_CUSTOM_HEADERS` gains `x-toonarrow-session:<session>`: the API key wire carries no session id; the
+ *   proxy reads the header and never forwards it.
+ * Vertex AI is not routed.
+ */
+export function geminiEnv(base: string, session: string, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!env.CODE_ASSIST_ENDPOINT) out.CODE_ASSIST_ENDPOINT = `${base}/codeassist`;
+  const auth = geminiAuth(env);
+  if (auth.type === 'gemini-api-key' && !env.GOOGLE_GEMINI_BASE_URL) {
+    out.GOOGLE_GEMINI_BASE_URL = `${base}/gemini`;
+    if (auth.fromEnv && !env.GEMINI_CLI_AUTH_OVERRIDE) out.GEMINI_CLI_AUTH_OVERRIDE = 'gemini-api-key';
+  }
+  const header = `${SESSION_HEADER}:${session}`;
+  out.GEMINI_CLI_CUSTOM_HEADERS = env.GEMINI_CLI_CUSTOM_HEADERS ? `${env.GEMINI_CLI_CUSTOM_HEADERS},${header}` : header;
+  return out;
+}
+
+/**
+ * Gemini CLI through the proxy, configured only through the environment: nothing is written to `~/.gemini` or to the
+ * project. Search/Edit and the shell read rewrite need a settings layer per run, which 0.72.0 does not offer (a
+ * system settings file is ignored unless root owns it and every parent directory), so `--toonarrow-tools` is not
+ * available: the flag is dropped with a notice.
+ */
+export async function launchGemini(argv: string[]): Promise<number> {
+  const { tools, args } = splitLauncherFlags(argv);
+  const config = loadConfig();
+  const base = `http://${config.host}:${config.port}`;
+  const features = await proxyFeatures(base);
+  if (runsVanilla('gemini', features)) {
+    console.error(features ? `toonarrow: proxy on ${base} is an older build without the Gemini routes (restart it); starting gemini without toonarrow` : vanillaNotice(base, 'gemini'));
+    return passthrough('gemini', args);
+  }
+  if (tools) console.error('toonarrow: --toonarrow-tools is not available on Gemini CLI 0.72 (it only reads system settings owned by root); starting gemini with the proxy only');
+  const env = cleanEnv();
+  // The launcher's pid keys the session on the API key wire: it lives as long as Gemini CLI.
+  Object.assign(env, geminiEnv(base, String(process.pid), env));
+  return run(env.TOONARROW_GEMINI_BIN ?? resolveClientBin('gemini'), args, env);
 }
 
 interface CodexSessionMeta {

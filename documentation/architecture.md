@@ -7,10 +7,10 @@ record token usage.
 ## Request flow
 
 ```text
-client (Claude Code / Codex / OpenCode / Kora)
+client (Claude Code / Codex / OpenCode / Kora / Gemini CLI)
   -> http://127.0.0.1:48700/<upstream>/<path>          named upstream from config (anthropic, openai, chatgpt, ...)
      or http://127.0.0.1:48700/_via/<scheme>/<host>/<path>   target carried in the path (Kora)
-  -> detectWire(path)        anthropic-messages | openai-responses | openai-chat | other
+  -> detectWire(path)        anthropic-messages | openai-responses | openai-chat | gemini-generate | other
   -> parse body, request metadata (model, stream, session, client)
   -> rewrites                shell results (compress.bash), skill listings (compress.skills)
                              re-serialized only when something changed
@@ -56,7 +56,7 @@ client (Claude Code / Codex / OpenCode / Kora)
 | `src/wire.ts`, `src/sse.ts`, `src/usage.ts` | wire detection, incremental SSE parser, provider-neutral usage, stream error events |
 | `src/meta.ts` | session and client identity, body decoding (gzip/br/zstd), header redaction |
 | `src/compress/shell/` | per-command rules by family (`files`, `git`, `tests`, `build`) and the registry in `index.ts`: ls -l, git log/status, grep/rg, find/fd, pytest, vitest/jest, tsc, go test, cargo, npm/pip install, make |
-| `src/compress/request.ts` | shell call/result pairing for Anthropic Messages, Responses API and Chat Completions; the Codex code-mode script reader (statement grammar, `write_stdin` sessions) |
+| `src/compress/request.ts` | shell call/result pairing for Anthropic Messages, Responses API, Chat Completions and Gemini `generateContent`; the Codex code-mode script reader (statement grammar, `write_stdin` sessions) |
 | `src/compress/memo.ts`, `src/session-memo.ts` | per-session memo of compression decisions and its on-disk store |
 | `src/compress/search.ts` | non-shell search results, lossless: OpenCode `grep` (common directory factored, `Line N:` -> `N:`), Kora `searchCode` (JSON -> grep-style text with count, truncation and note); `is_error` results untouched; Anthropic, Chat Completions and Responses wires |
 | `src/compress/json.ts` | byte-preserving JSON edits: in-place replacement of top-level string fields (also inside one top-level object field), whitespace-only minify |
@@ -65,7 +65,7 @@ client (Claude Code / Codex / OpenCode / Kora)
 | `src/estimate.ts` | `toonarrow estimate`: local history of each client rebuilt as its request bodies and passed to the proxy's rewrites, offline |
 | `src/ledger.ts`, `src/report.ts` | JSONL usage ledger; aggregation shared by `toonarrow stats` and the dashboard |
 | `src/dashboard.ts` | local dashboard page served at `/_toonarrow/` |
-| `src/launch.ts`, `src/codex-config.ts` | client launchers, shims, the Claude Code and Codex `PreToolUse` hooks, the OpenCode shell rewrite; the `developer_instructions` a Codex run would use (TOML string reader) |
+| `src/launch.ts`, `src/codex-config.ts` | client launchers (Gemini CLI: environment only), shims, the Claude Code and Codex `PreToolUse` hooks, the OpenCode shell rewrite; the `developer_instructions` a Codex run would use (TOML string reader) |
 | `src/opencode-plugin/` | OpenCode 2.x plugin loaded by `toonarrow opencode --toonarrow-tools`: passes each `shell` call and the agent's permission rules to `toonarrow hook opencode`, replaces the command when told to |
 | `src/shell-read.ts` | shell commands that only read files (`cat`, `head`, `sed -n` ranges, `grep`/`rg`, `find -name`, alone or chained), the Search calls that serve them and the `toonarrow search` command the hooks substitute |
 | `src/session-share.ts` | Session state (files seen for Edit's read-gate, views returned for `[unchanged]` stubs) shared by the MCP server and `toonarrow search` of one agent session: append-only log keyed by a pid (Claude Code's, or the `toonarrow codex`/`opencode` launcher's); Codex sessions keep it in a directory under `$TMPDIR` (see Shared session state) |
@@ -96,6 +96,7 @@ Shell tools whose results are compressed:
 | Codex | `custom_tool_call` `exec` scripts made only of known statements (below); `function_call` `exec_command`/`shell`/`bash` | `*_output`: a header (`Script completed\nWall time …`), then one part per call in call order: JSON `{output}`, a `Promise.allSettled` result `{status, value: {output}}`, or the plain output; a single call may also be `...Output:\n<text>`. Parts that do not line up one per call pass through |
 | OpenCode 2.x | `shell`, `input.command` (Chat, Anthropic and Responses wires) | `role: tool` message, `tool_result` or `function_call_output` |
 | Kora | `executeCommand`, `{command, readOnly}` | JSON `{success, stdout, stderr, exit_code}`: `stdout` and `stderr` are compressed |
+| Gemini CLI 0.72.0 | `functionCall {id, name: run_shell_command, args: {command}}` in a `model` turn | `functionResponse {id, name, response: {output}}` in the next `user` turn: `<untrusted_context[ source="shell_remote"]>\nOutput: <text>` then, each only when it applies, `Error:`, `Exit Code:`, `Signal:`, `Background PIDs:`, `Process Group PGID:` lines and `\n</untrusted_context>`, plus `\n\n[System] Tool input parameters … were modified by a hook before execution.` when a hook changed the command. Only `<text>` is compressed; `(empty)`, summaries, cancelled or backgrounded commands and `response.error` pass |
 
 Codex code-mode statements (Codex 0.160-0.166): `text(await tools.X({...}))`; `const r = await tools.X({...});
 text(r.output)` or `text(JSON.stringify(r))`; `const rs = await Promise.allSettled([...])` or `Promise.all([...])`
@@ -107,6 +108,15 @@ other statement (`ALL_TOOLS` lookups, post-processing like `.slice()`, template 
 script alone. Codex merges or truncates the parts when the output is too long; then the count no longer matches
 and nothing is touched.
 
+Gemini (`gemini-generate`, Gemini CLI 0.72.0 against a scripted server): with an API key `POST
+<base>/v1beta/models/<model>:streamGenerateContent?alt=sse` (`:generateContent` for side calls such as the model
+router), body `{contents, systemInstruction, tools, generationConfig}`; with Google sign-in (Code Assist) `POST
+<endpoint>/v1internal:streamGenerateContent?alt=sse`, body `{model, project, user_prompt_id, request: {contents, …,
+session_id}}`. Other Code Assist methods (`loadCodeAssist`, `retrieveUserQuota`, `listExperiments`, `countTokens`)
+are `other`. Every call carries an `id` that its response repeats; parallel calls are parts of one turn. Streams are
+`data: {candidates, usageMetadata, modelVersion, responseId}` events, wrapped as `{response: {…}, traceId}` by Code
+Assist. The upstreams are `gemini` (`generativelanguage.googleapis.com`) and `codeassist` (`cloudcode-pa.googleapis.com`).
+
 Skill listings: OpenCode `<available_skills>` (XML entries `<id>/<name>/<description>`), Kora `## Available Skills`
 (lines `- **name**: description`), Codex `<skills_instructions>` (`### Skill roots` table, then `### Available
 skills` lines `- name: [description ](file: rN/path/SKILL.md)`). Codex entries without a description whose file is
@@ -116,11 +126,17 @@ recoverable, so this runs without `compress.skills`, and only when it makes the 
 
 Session identity, in order: `x-claude-code-session-id`, Claude Code `metadata.user_id`, `session_id` header (Codex),
 `session_id` body field (Kora, which may also send `x-opencode-session-id` from a session-header rule),
-`x-opencode-session-id`, `prompt_cache_key`.
+`x-opencode-session-id`, `prompt_cache_key`. On the Gemini wire: `request.session_id` (Code Assist, Gemini's own
+session), else `x-toonarrow-session`, which `toonarrow gemini` adds through `GEMINI_CLI_CUSTOM_HEADERS` with its own
+pid (the API key wire carries no session id). The proxy never forwards that header.
 
 ## Usage accounting
 
 - `input` excludes cached tokens on every wire, so `input + cacheRead + cacheWrite` is the full prompt.
+- Gemini `usageMetadata` (field names from the API reference; the scripted server cannot prove them on a live
+  stream): `input = promptTokenCount + toolUsePromptTokenCount - cachedContentTokenCount`, `cacheRead =
+  cachedContentTokenCount`, `output = candidatesTokenCount + thoughtsTokenCount` (thinking is billed as output),
+  `reasoning = thoughtsTokenCount`; the last chunk that carries usage wins, `modelVersion` names the model.
 - Saved tokens are estimated per request: characters removed by toonarrow times the request's own token density
   (billed prompt tokens divided by the bytes actually sent). They are tokens that would otherwise have been sent in
   that request.
@@ -131,7 +147,7 @@ Session identity, in order: `x-claude-code-session-id`, Claude Code `metadata.us
   not over the Responses WebSocket).
 - An error event inside a 2xx stream (for example a gateway 429 relayed as an SSE event) is recorded as
   `stream error: ...` and counted as a failed request.
-- Only inference requests (Anthropic Messages, Responses, Chat Completions) enter totals, sessions, models and
+- Only inference requests (Anthropic Messages, Responses, Chat Completions, Gemini generateContent) enter totals, sessions, models and
   clients. Model lists, health probes and other paths are only counted, as "not inference".
 
 ## Search output budget
@@ -203,7 +219,7 @@ Three additions to `Search` and `Edit` (src/mcp/*), each a pure function of the 
 
 ## Client integration
 
-**Shims (default).** `toonarrow install` writes `claude`, `codex`, `opencode` and `kora` shims to `~/.toonarrow/bin`
+**Shims (default).** `toonarrow install` writes `claude`, `codex`, `opencode`, `kora` and `gemini` shims to `~/.toonarrow/bin`
 and puts that directory first in PATH through a marked block in `~/.zshrc`. A shim:
 
 - checks `/_toonarrow/health`; when the proxy is down or toonarrow is off it runs the real client unchanged;
@@ -304,6 +320,47 @@ exception is resuming a Codex session recorded under toonarrow 0.1.x's custom pr
   Verified on OpenCode 2.4.2 with a scripted Chat Completions server, the plugin from source and compiled.
 - Kora CLI: `KORA_LLM_PROXY=<proxy>`; Kora rewrites every remote provider base URL to `/_via/`. Kora Desktop has an
   opt-in setting instead (an app started from Finder sees no shell environment).
+- Gemini CLI (0.72.0): proxy only (compression, ledger, shim, off/vanilla), configured through the environment;
+  nothing written to `~/.gemini` or the project. A proxy whose health lacks the `gemini` feature counts as down.
+  - `CODE_ASSIST_ENDPOINT=<proxy>/codeassist` always (only Google sign-in and compute credentials use it; the OAuth
+    exchange goes straight to Google), unless the user set one.
+  - `GOOGLE_GEMINI_BASE_URL=<proxy>/gemini` when the API key is the auth, unless the user set a base URL (a
+    gateway): `security.auth.selectedType = gemini-api-key` in the user settings (`$GEMINI_CLI_HOME/.gemini` or
+    `~/.gemini`, JSON with comments; only that field is read), or `GEMINI_API_KEY` in the environment and no
+    `selectedType`.
+  - `GEMINI_CLI_AUTH_OVERRIDE=gemini-api-key` only in that second case, unless the user set one. **Unofficial seam.**
+    With the key only in the environment Gemini ranks the base URL above `GEMINI_API_KEY`, picks the `gateway` type
+    and exits with "Invalid auth method selected." (41, verified); the override fixes it (verified). It is not
+    documented: `gemini.js` uses it to pass the chosen auth type to the child it relaunches (memory flags, sandbox)
+    and deletes it from the environment after the first child starts, so a later relaunch inside the same run
+    detects `gateway` again. Recheck it on every Gemini CLI upgrade; when it breaks, those runs fall back to going
+    direct (drop the base URL for the env-only key) and the user chooses "Use Gemini API Key" in `/auth`.
+  - `GEMINI_CLI_CUSTOM_HEADERS` gains `x-toonarrow-session:<launcher pid>` (the API key wire carries no session id).
+  - Vertex AI is not routed.
+  - `--toonarrow-tools` is dropped with a one-line notice: no Search/Edit, shell read rewrite or short-answer rule.
+
+  **Blocked: no settings layer per run.** `GEMINI_CLI_SYSTEM_SETTINGS_PATH` and `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` are
+  skipped ("Security Warning: Skipping system settings file … is not owned by root") unless the file and every parent
+  directory are owned by root and not writable by group or others; the `command` of their MCP servers too. Flags add
+  neither MCP servers nor hooks. What 0.72.0 does offer, verified: `--policy <toml>` with `deny` rules removes native
+  tools from the request (but replaces the user's `~/.gemini/policies` instead of adding to it); a `BeforeTool` hook
+  runs before the policy check and the confirmation, so both see the rewritten command, and its `tool_input` is
+  merged into the arguments; hooks of the user and workspace layers all run, `tools.exclude` is their union; the
+  `instructions` of an MCP server reach the model inside the first user message (`<project_context>`, trusted folders
+  only), as does a `GEMINI.md` of an `--include-directories` directory, which in interactive mode asks for trust at
+  every start. Options for the tools, if Gemini still offers no per-run seam (decision D, the current state, is the
+  proxy only):
+  - A. Overlay `GEMINI_CLI_HOME`: a per-run home that links every entry of `~/.gemini` except a generated
+    `settings.json` (user settings plus the toonarrow MCP server, hook and exclusions). Per run, but fragile: Gemini's
+    writes to its settings are lost, files it creates in `~/.gemini` (first login, trusted folders) land in the
+    overlay, and `~/.agents` moves with the home.
+  - B. Extension in `~/.gemini/extensions/toonarrow` (`mcpServers`, `hooks`, `excludeTools` in the manifest): writes
+    to the user's configuration and is active without toonarrow too, unless runs pass `-e`, which turns off every
+    extension not listed.
+  - C. Root-owned system settings (`/Library/Application Support/GeminiCli/settings.json`, `sudo` at install):
+    global and static, active in vanilla runs too.
+  - In A, B and C the hook runs before the policy check, so a `deny` rule on `cat *` judges the rewritten command:
+    the same rule check the OpenCode plugin needs.
 
 The short-answer rule can be left out with `--toonarrow-no-brief` (Claude Code keeps the file-tool rule).
 

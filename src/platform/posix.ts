@@ -32,7 +32,7 @@ export function withShimPathBlock(text: string, add: boolean, shimDir: string): 
   if (!add) return out;
   const block = [
     RC_BEGIN,
-    '# toonarrow attaches to claude, codex, opencode and kora when it runs (`toonarrow uninstall` removes this block).',
+    '# toonarrow attaches to claude, codex, opencode, kora and gemini when it runs (`toonarrow uninstall` removes this block).',
     `case ":$PATH:" in *":${shimDir}:"*) ;; *) export PATH="${shimDir}:$PATH" ;; esac`,
     RC_END,
   ].join('\n');

@@ -56,9 +56,18 @@ function claudeUserIdSession(userId: string): string | undefined {
   return /session_([0-9a-f-]{36})/i.exec(userId)?.[1];
 }
 
+/** Header the `toonarrow gemini` launcher adds through `GEMINI_CLI_CUSTOM_HEADERS`; never forwarded upstream. */
+export const SESSION_HEADER = 'x-toonarrow-session';
+
 // Candidate session identifiers, most specific first.
-// Verified on Claude Code 2.1.312, Codex 0.160.1 and OpenCode 2.2.0 (documentation/architecture.md).
-function sessionOf(headers: IncomingHttpHeaders, body: Json | undefined): [string, string] | undefined {
+// Verified on Claude Code 2.1.312, Codex 0.160.1, OpenCode 2.2.0 and Gemini CLI 0.72.0 (documentation/architecture.md).
+function sessionOf(wire: Wire, headers: IncomingHttpHeaders, body: Json | undefined): [string, string] | undefined {
+  if (wire === 'gemini-generate') {
+    // Code Assist carries Gemini CLI's own session id; the API key wire carries none, only the launcher's header.
+    if (typeof body?.request?.session_id === 'string') return [body.request.session_id, 'body:request.session_id'];
+    const launcher = header(headers, SESSION_HEADER);
+    return launcher ? [launcher, `header:${SESSION_HEADER}`] : undefined;
+  }
   const claudeHeader = header(headers, 'x-claude-code-session-id');
   if (claudeHeader) return [claudeHeader, 'header:x-claude-code-session-id'];
   const userId = body?.metadata?.user_id;
@@ -77,11 +86,17 @@ function sessionOf(headers: IncomingHttpHeaders, body: Json | undefined): [strin
   return undefined;
 }
 
-export function requestMeta(_wire: Wire, headers: IncomingHttpHeaders, body: Json | undefined): RequestMeta {
-  const session = sessionOf(headers, body);
+/** Gemini names the model and the streaming mode in the path: `/models/<model>:streamGenerateContent`. */
+function geminiPathMeta(pathname: string): { model?: string; stream: boolean } {
+  return { model: /\/models\/([^/:]+):/.exec(pathname)?.[1], stream: pathname.endsWith(':streamGenerateContent') };
+}
+
+export function requestMeta(wire: Wire, headers: IncomingHttpHeaders, body: Json | undefined, pathname = ''): RequestMeta {
+  const session = sessionOf(wire, headers, body);
+  const gemini = wire === 'gemini-generate' ? geminiPathMeta(pathname) : undefined;
   return {
-    model: typeof body?.model === 'string' ? body.model : undefined,
-    stream: typeof body?.stream === 'boolean' ? body.stream : undefined,
+    model: typeof body?.model === 'string' ? body.model : gemini?.model,
+    stream: typeof body?.stream === 'boolean' ? body.stream : gemini?.stream,
     sessionKey: session?.[0],
     sessionSource: session?.[1],
     client: header(headers, 'user-agent')?.split(' ')[0],
@@ -103,7 +118,7 @@ export function redactHeaders(headers: IncomingHttpHeaders): Record<string, stri
 export function bodyShape(body: Json | undefined): Json | undefined {
   if (!body) return undefined;
   const shape: Json = { keys: Object.keys(body).sort() };
-  for (const k of ['messages', 'input', 'tools', 'system']) {
+  for (const k of ['messages', 'input', 'tools', 'system', 'contents']) {
     const v = body[k];
     if (Array.isArray(v)) shape[`${k}.length`] = v.length;
     else if (typeof v === 'string') shape[`${k}.chars`] = v.length;

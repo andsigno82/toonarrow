@@ -53,6 +53,9 @@ export const DEFAULT_CONFIG: Config = {
     anthropic: 'https://api.anthropic.com',
     openai: 'https://api.openai.com',
     chatgpt: 'https://chatgpt.com/backend-api/codex',
+    // Gemini CLI: API key (GOOGLE_GEMINI_BASE_URL) and Google sign-in (Code Assist, CODE_ASSIST_ENDPOINT).
+    gemini: 'https://generativelanguage.googleapis.com',
+    codeassist: 'https://cloudcode-pa.googleapis.com',
     // OpenCode providers (base URLs from the models.dev catalog).
     'zai-coding-plan': 'https://api.z.ai/api/coding/paas/v4',
     minimax: 'https://api.minimax.io/anthropic/v1',

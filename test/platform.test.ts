@@ -88,7 +88,7 @@ test('darwin service, wrapper, shim and rc text keep the bytes of the pre-refact
       'export FOO=1',
       '',
       '# >>> toonarrow shims >>>',
-      '# toonarrow attaches to claude, codex, opencode and kora when it runs (`toonarrow uninstall` removes this block).',
+      '# toonarrow attaches to claude, codex, opencode, kora and gemini when it runs (`toonarrow uninstall` removes this block).',
       'case ":$PATH:" in *":/h/bin:"*) ;; *) export PATH="/h/bin:$PATH" ;; esac',
       '# <<< toonarrow shims <<<',
       '',

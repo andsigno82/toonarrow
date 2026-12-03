@@ -1,5 +1,5 @@
 import type { CompressConfig } from './config.ts';
-import { rewriteAnthropic, rewriteChat, rewriteResponses, rewrote } from './compress/request.ts';
+import { rewriteAnthropic, rewriteChat, rewriteGemini, rewriteResponses, rewrote } from './compress/request.ts';
 import type { ResponsesState, RewriteStats } from './compress/request.ts';
 import { rewriteSkills } from './compress/skills.ts';
 import type { SkillStats } from './compress/skills.ts';
@@ -33,6 +33,7 @@ export function rewriteRequest(
     if (wire === 'anthropic-messages') compression = rewriteAnthropic(json, memo);
     else if (wire === 'openai-responses') compression = rewriteResponses(json, memo, state);
     else if (wire === 'openai-chat') compression = rewriteChat(json, memo);
+    else if (wire === 'gemini-generate') compression = rewriteGemini(json, memo);
   }
   // The lossless Codex regrouping always runs; dropping descriptions needs compress.skills.
   const keep = compress.skills ? (memo ? memo.keepSkills(keepSkills) : keepSkills) : undefined;

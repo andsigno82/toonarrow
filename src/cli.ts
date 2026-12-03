@@ -8,7 +8,7 @@ import type { Config } from './config.ts';
 import { Ledger, dayStamp } from './ledger.ts';
 import { clientLabel, grouped, isInference } from './report.ts';
 import type { LedgerEntry } from './ledger.ts';
-import { SHIM_CLIENTS, SHIM_DIR, codexPreToolUseHook, launchClaude, launchCodex, launchKora, launchOpencode, launchShim, opencodeShellRewrite, preToolUseHook, subagentStartHook } from './launch.ts';
+import { SHIM_CLIENTS, SHIM_DIR, codexPreToolUseHook, launchClaude, launchCodex, launchGemini, launchKora, launchOpencode, launchShim, opencodeShellRewrite, preToolUseHook, subagentStartHook } from './launch.ts';
 import { currentPlatform } from './platform/index.ts';
 import { VERSION, createProxyServer } from './proxy.ts';
 import { SessionMemoStore } from './session-memo.ts';
@@ -145,8 +145,9 @@ function env(client: string | undefined): void {
     codex: `# ~/.codex/config.toml (user-level only): the built-in openai provider through toonarrow\nopenai_base_url = "${u}/chatgpt"     # ChatGPT login; "${u}/openai/v1" with an API key`,
     opencode: `// opencode.json\n{\n  "provider": {\n    "anthropic": { "options": { "baseURL": "${u}/anthropic/v1" } },\n    "openai": { "options": { "baseURL": "${u}/openai/v1" } }\n  }\n}`,
     kora: `# Kora CLI: every remote provider goes through toonarrow (/_via/<scheme>/<host>/<path>)\nexport KORA_LLM_PROXY=${u}`,
+    gemini: `# Gemini CLI: Google sign-in (Code Assist), and the API key when selected in /auth\nexport CODE_ASSIST_ENDPOINT=${u}/codeassist\nexport GOOGLE_GEMINI_BASE_URL=${u}/gemini`,
   };
-  for (const k of ['claude', 'codex', 'opencode', 'kora']) snippets[k] = HARD_DEPENDENCY + snippets[k];
+  for (const k of ['claude', 'codex', 'opencode', 'kora', 'gemini']) snippets[k] = HARD_DEPENDENCY + snippets[k];
   if (!client || !snippets[client]) {
     console.error(`usage: toonarrow env <${Object.keys(snippets).join('|')}>`);
     process.exitCode = 1;
@@ -162,8 +163,8 @@ usage:
   toonarrow off | on                      off: new sessions start without toonarrow and the proxy relays open ones unchanged; on: undo
   toonarrow stats [--days N] [--by day|model|session|upstream|client]
   toonarrow dashboard                     open the local dashboard (served by the running proxy at /_toonarrow/)
-  toonarrow install | uninstall           background service (launchd on macOS, systemd --user on Linux), ~/.local/bin/toonarrow wrapper, client shims (claude, codex, opencode, kora)
-  toonarrow env <claude|codex|opencode|kora>
+  toonarrow install | uninstall           background service (launchd on macOS, systemd --user on Linux), ~/.local/bin/toonarrow wrapper, client shims (claude, codex, opencode, kora, gemini)
+  toonarrow env <claude|codex|opencode|kora|gemini>
   toonarrow skills [--min N] [--write]    rank skills by use (OpenCode, Claude Code, Kora); --write keeps descriptions only for those
   toonarrow estimate [--days N]           what toonarrow would save on your local Claude Code, Codex, OpenCode and Kora history (default 30 days)
   toonarrow mcp                           MCP stdio server with the Search and Edit tools
@@ -172,6 +173,7 @@ usage:
   toonarrow codex [--toonarrow-tools] [args] run Codex through toonarrow (proxy, short-answer rule; --toonarrow-tools adds the Search/Edit MCP tools and runs shell file reads as Search)
   toonarrow opencode [--toonarrow-tools] [args] run OpenCode through toonarrow (private server + proxy; --toonarrow-tools swaps native file tools for toonarrow_Search/toonarrow_Edit and runs shell file reads as Search)
   toonarrow kora [args]                   run the Kora CLI through toonarrow (KORA_LLM_PROXY)
+  toonarrow gemini [args]                 run Gemini CLI through toonarrow (proxy only: CODE_ASSIST_ENDPOINT, GOOGLE_GEMINI_BASE_URL with an API key)
                                      claude/codex/opencode add a short-answers rule to the system prompt; --toonarrow-no-brief leaves it out
   toonarrow config                        print config path and effective config`;
 
@@ -276,6 +278,9 @@ async function main(argv: string[]): Promise<void> {
       return;
     case 'kora':
       process.exitCode = await launchKora(args);
+      return;
+    case 'gemini':
+      process.exitCode = await launchGemini(args);
       return;
     case 'shim':
       process.exitCode = await launchShim(args[0] ?? '', args.slice(1));

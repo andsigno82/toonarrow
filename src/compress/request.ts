@@ -451,3 +451,74 @@ export function rewriteAnthropic(body: Json, memo?: Memo): RewriteStats {
   }
   return stats;
 }
+
+/** Gemini CLI's shell tool. */
+const GEMINI_SHELL = 'run_shell_command';
+
+/**
+ * Lines Gemini CLI appends after the output of `run_shell_command`, in this order, each only when it applies
+ * (`tools/shell.ts` of 0.72.0). A process-level `Error:` is one line here; a longer one stays part of the output.
+ */
+const GEMINI_SHELL_TRAILER = [/^Process Group PGID: \d+$/, /^Background PIDs: [\d, ]+$/, /^Signal: \S+$/, /^Exit Code: -?\d+$/, /^Error: .*$/];
+
+/**
+ * Splits Gemini's shell text `Output: <output>[\nError: …][\nExit Code: N][\nSignal: …][\nBackground PIDs: …][\nProcess Group PGID: N]`
+ * into the output and the trailer that follows it; undefined when the text does not start that way.
+ */
+function splitGeminiShell(content: string): { output: string; trailer: string } | undefined {
+  if (!content.startsWith('Output: ')) return undefined;
+  const lines = content.slice(8).split('\n');
+  let end = lines.length;
+  for (const re of GEMINI_SHELL_TRAILER) if (end > 1 && re.test(lines[end - 1]!)) end--;
+  const trailer = lines.slice(end).map((l) => `\n${l}`).join('');
+  return { output: lines.slice(0, end).join('\n'), trailer };
+}
+
+const UNTRUSTED_OPEN = /^<untrusted_context[^>\n]*>\n/;
+const UNTRUSTED_CLOSE = '\n</untrusted_context>';
+
+/**
+ * One `run_shell_command` result of Gemini CLI 0.72.0: `<untrusted_context[ source="…"]>\n<shell text>\n</untrusted_context>`,
+ * optionally followed by Gemini's note that a hook changed the command. Only the output is compressed; wrapper,
+ * trailer and note keep their bytes. Inside the wrapper Gemini escapes `</untrusted_context>`, so its last occurrence
+ * closes it. Any other shape (a summary, a cancelled or backgrounded command) passes unchanged.
+ */
+function compressGeminiShell(ctx: Ctx, command: string, text: string): string {
+  const open = UNTRUSTED_OPEN.exec(text)?.[0];
+  const close = open ? text.lastIndexOf(UNTRUSTED_CLOSE) : -1;
+  if (!open || close < open.length) return text;
+  const parts = splitGeminiShell(text.slice(open.length, close));
+  if (!parts || parts.output === '(empty)') return text;
+  const output = compressInto(ctx, command, parts.output);
+  return output === parts.output ? text : `${open}Output: ${output}${parts.trailer}${text.slice(close)}`;
+}
+
+/**
+ * Gemini `generateContent`/`streamGenerateContent` (Gemini CLI): a `model` turn's `functionCall {id, name, args}` is
+ * answered in the next `user` turn by a `functionResponse` with the same `id`, whose `response.output` holds the text.
+ * The API key wire sends `{contents, ...}`, Code Assist the same request inside `request`. Only `response.output` of
+ * `run_shell_command` results is touched (errors arrive as `response.error` and stay as they are).
+ */
+export function rewriteGemini(body: Json, memo?: Memo): RewriteStats {
+  const stats = emptyStats();
+  const ctx: Ctx = { stats, memo };
+  const request = Array.isArray(body.contents) ? body : body.request;
+  if (!request || !Array.isArray(request.contents)) return stats;
+  const commands = new Map<string, string>();
+  for (const content of request.contents) {
+    if (!Array.isArray(content?.parts)) continue;
+    for (const part of content.parts) {
+      const call = part?.functionCall;
+      if (content.role === 'model' && call?.name === GEMINI_SHELL && typeof call.id === 'string' && typeof call.args?.command === 'string') {
+        commands.set(call.id, call.args.command);
+        continue;
+      }
+      const result = part?.functionResponse;
+      if (content.role !== 'user' || result?.name !== GEMINI_SHELL || typeof result.id !== 'string') continue;
+      const command = commands.get(result.id);
+      if (command === undefined || typeof result.response?.output !== 'string') continue;
+      result.response.output = compressGeminiShell(ctx, command, result.response.output);
+    }
+  }
+  return stats;
+}

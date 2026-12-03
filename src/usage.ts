@@ -63,8 +63,40 @@ export function normalizeChat(u: Json): Usage {
   };
 }
 
+/**
+ * Gemini `usageMetadata`: `promptTokenCount` includes `cachedContentTokenCount`; tool-use prompt tokens are input too;
+ * `candidatesTokenCount` leaves out the thinking tokens, billed as output (`thoughtsTokenCount`).
+ */
+export function normalizeGemini(u: Json): Usage {
+  const cached = num(u.cachedContentTokenCount);
+  const thoughts = num(u.thoughtsTokenCount);
+  return {
+    input: num(u.promptTokenCount) + num(u.toolUsePromptTokenCount) - cached,
+    cacheRead: cached,
+    cacheWrite: 0,
+    output: num(u.candidatesTokenCount) + thoughts,
+    reasoning: thoughts,
+  };
+}
+
+/** One Gemini response or stream chunk; Code Assist wraps it as `{response: {...}, traceId}`. */
+const geminiResponse = (ev: Json): Json => (ev.response && typeof ev.response === 'object' && !Array.isArray(ev.response) ? ev.response : ev);
+
+/** Model and usage of a Gemini chunk, when it carries them (usage arrives with the last chunk). */
+function geminiUsage(ev: Json, into: CollectedUsage): void {
+  const r = geminiResponse(ev);
+  if (typeof r.modelVersion === 'string') into.model = r.modelVersion;
+  if (r.usageMetadata && typeof r.usageMetadata === 'object') into.usage = normalizeGemini(r.usageMetadata);
+}
+
 /** Extracts model + usage from a complete (non-streaming) JSON response body. */
 export function usageFromBody(wire: Wire, body: Json): CollectedUsage {
+  if (wire === 'gemini-generate') {
+    // Without `alt=sse` streamGenerateContent answers a JSON array of chunks.
+    const out: CollectedUsage = {};
+    for (const ev of Array.isArray(body) ? body : [body]) if (ev && typeof ev === 'object') geminiUsage(ev, out);
+    return out;
+  }
   const model = typeof body.model === 'string' ? body.model : undefined;
   if (!body.usage || typeof body.usage !== 'object') return { model };
   if (wire === 'anthropic-messages') return { model, usage: normalizeAnthropic(body.usage) };
@@ -82,10 +114,12 @@ function parseJson(data: string): Json | undefined {
   }
 }
 
-/** Error carried by one stream event: Anthropic `error`, Responses `error`/`response.failed`, Chat `{error}`. */
+/** Error carried by one stream event: Anthropic `error`, Responses `error`/`response.failed`, Chat and Gemini `{error}`. */
 export function streamErrorOf(wire: Wire, ev: Json): string | undefined {
   const e =
-    wire === 'anthropic-messages'
+    wire === 'gemini-generate'
+      ? (ev.error ?? geminiResponse(ev).error)
+      : wire === 'anthropic-messages'
       ? ev.type === 'error' ? ev.error : undefined
       : wire === 'openai-responses'
         ? ev.type === 'error' ? (ev.error ?? ev) : ev.type === 'response.failed' ? ev.response?.error : undefined
@@ -124,6 +158,8 @@ function streamCollector(wire: Wire): UsageCollector {
     } else if (wire === 'openai-chat') {
       if (typeof ev.model === 'string') result.model = ev.model;
       if (ev.usage) result.usage = normalizeChat(ev.usage);
+    } else if (wire === 'gemini-generate') {
+      geminiUsage(ev, result);
     }
   });
 

@@ -6,7 +6,7 @@ import { searchCommand } from '../src/shell-read.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chmodSync } from 'node:fs';
-import { claudeInstructions, codexApiKeyAuth, codexGuidanceOverrides, codexProviderOverrides, codexResumeProvider, opencodeConfig, opencodeOpenaiAuth, preToolUseHook, resolveClientBin, shimScript, splitLauncherFlags, subagentStartHook, healthFeatures, runsVanilla, claudeLaunchArgs, GATED_TOOLS, withShimPathBlock } from '../src/launch.ts';
+import { claudeInstructions, codexApiKeyAuth, codexGuidanceOverrides, codexProviderOverrides, codexResumeProvider, opencodeConfig, opencodeOpenaiAuth, preToolUseHook, resolveClientBin, shimScript, splitLauncherFlags, subagentStartHook, healthFeatures, runsVanilla, claudeLaunchArgs, GATED_TOOLS, withShimPathBlock, geminiAuth, geminiEnv, stripJsonComments } from '../src/launch.ts';
 
 // A toonarrow home without the off file: the hook tests never depend on the state of the real ~/.toonarrow.
 const onHome = mkdtempSync(join(tmpdir(), 'toonarrow-on-'));
@@ -287,6 +287,49 @@ test('launchers and shims start the client without toonarrow when the proxy is d
   }
   assert.equal(runsVanilla('kora', []), true, 'kora needs the /_via/ route');
   assert.equal(runsVanilla('claude', []), false);
+  assert.equal(runsVanilla('gemini', undefined), true);
+  assert.equal(runsVanilla('gemini', ['via', 'responses-websocket']), true, 'gemini needs a build with its upstreams');
+  assert.equal(runsVanilla('gemini', ['via', 'gemini']), false);
+});
+
+test('gemini launcher: auth type from the user settings (JSON with comments), else from the environment', () => {
+  const home = mkdtempSync(join(tmpdir(), 'toonarrow-gemini-home-'));
+  const env = { GEMINI_CLI_HOME: home };
+  assert.deepEqual(geminiAuth(env), { fromEnv: true }, 'no settings, no variables: Gemini asks');
+  assert.deepEqual(geminiAuth({ ...env, GEMINI_API_KEY: 'k' }), { type: 'gemini-api-key', fromEnv: true });
+  assert.deepEqual(geminiAuth({ ...env, GEMINI_API_KEY: 'k', GOOGLE_GEMINI_BASE_URL: 'https://gw' }), { type: 'gateway', fromEnv: true });
+  assert.deepEqual(geminiAuth({ ...env, GEMINI_API_KEY: 'k', GOOGLE_GENAI_USE_GCA: 'true' }), { type: 'oauth-personal', fromEnv: true });
+  mkdirSync(join(home, '.gemini'));
+  writeFileSync(join(home, '.gemini', 'settings.json'), '{\n  // chosen in /auth\n  "security": { "auth": { /* the type */ "selectedType": "oauth-personal" } },\n  "url": "http://x//y"\n}\n');
+  assert.deepEqual(geminiAuth({ ...env, GEMINI_API_KEY: 'k' }), { type: 'oauth-personal', fromEnv: false }, 'the settings win over the environment');
+  assert.equal(stripJsonComments('{"a": "b // c", /* x */ "d": 1} // e'), '{"a": "b // c",  "d": 1} ');
+});
+
+test('gemini launcher: Code Assist always routed, the API key routed, the auth override only for a key in the environment', () => {
+  const home = mkdtempSync(join(tmpdir(), 'toonarrow-gemini-env-'));
+  mkdirSync(join(home, '.gemini'));
+  const base = 'http://127.0.0.1:48700';
+  const settings = (type: string) => writeFileSync(join(home, '.gemini', 'settings.json'), JSON.stringify({ security: { auth: { selectedType: type } } }));
+  settings('gemini-api-key');
+  assert.deepEqual(geminiEnv(base, '77', { GEMINI_CLI_HOME: home }), {
+    CODE_ASSIST_ENDPOINT: `${base}/codeassist`,
+    GOOGLE_GEMINI_BASE_URL: `${base}/gemini`,
+    GEMINI_CLI_CUSTOM_HEADERS: 'x-toonarrow-session:77',
+  });
+  assert.deepEqual(geminiEnv(base, '77', { GEMINI_CLI_HOME: home, GOOGLE_GEMINI_BASE_URL: 'https://gw', CODE_ASSIST_ENDPOINT: 'https://ca', GEMINI_CLI_CUSTOM_HEADERS: 'a:b' }), {
+    GEMINI_CLI_CUSTOM_HEADERS: 'a:b,x-toonarrow-session:77',
+  }, "the user's own endpoints stay");
+  settings('oauth-personal');
+  assert.deepEqual(Object.keys(geminiEnv(base, '77', { GEMINI_CLI_HOME: home, GEMINI_API_KEY: 'k' })), ['CODE_ASSIST_ENDPOINT', 'GEMINI_CLI_CUSTOM_HEADERS']);
+  const bare = mkdtempSync(join(tmpdir(), 'toonarrow-gemini-bare-'));
+  assert.deepEqual(geminiEnv(base, '77', { GEMINI_CLI_HOME: bare, GEMINI_API_KEY: 'k' }), {
+    CODE_ASSIST_ENDPOINT: `${base}/codeassist`,
+    GOOGLE_GEMINI_BASE_URL: `${base}/gemini`,
+    GEMINI_CLI_AUTH_OVERRIDE: 'gemini-api-key',
+    GEMINI_CLI_CUSTOM_HEADERS: 'x-toonarrow-session:77',
+  }, 'a key only in the environment: the override keeps the base URL from turning into the gateway type');
+  assert.equal(geminiEnv(base, '77', { GEMINI_CLI_HOME: bare, GEMINI_API_KEY: 'k', GEMINI_CLI_AUTH_OVERRIDE: 'oauth-personal' }).GEMINI_CLI_AUTH_OVERRIDE, undefined, "the user's override stays");
+  assert.deepEqual(Object.keys(geminiEnv(base, '77', { GEMINI_CLI_HOME: bare })), ['CODE_ASSIST_ENDPOINT', 'GEMINI_CLI_CUSTOM_HEADERS'], 'no auth yet: Gemini asks, nothing forced');
 });
 
 test('hook leaves files Search cannot serve to native Read, the only tool that renders them', async () => {

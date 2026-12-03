@@ -10,6 +10,7 @@ import type { Config } from '../src/config.ts';
 import { Ledger } from '../src/ledger.ts';
 import type { LedgerEntry } from '../src/ledger.ts';
 import { createProxyServer, resolveTarget } from '../src/proxy.ts';
+import { CODE_ASSIST_BODY, CODE_ASSIST_PATH, GEMINI_API_KEY_BODY, GEMINI_API_KEY_PATH } from './fixtures/gemini-cli.ts';
 
 const ANTHROPIC_SSE =
   'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-x","usage":{"input_tokens":3,"cache_creation_input_tokens":10,"cache_read_input_tokens":900,"output_tokens":1}}}\n\n' +
@@ -57,6 +58,12 @@ before(async () => {
       } else if (req.url === '/base/slow') {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write('event: ping\ndata: {}\n\n');
+      } else if (req.url?.includes(':streamGenerateContent')) {
+        // Gemini: usage with the last chunk; Code Assist wraps each chunk in `response`.
+        const wrap = (o: object): object => (req.url!.includes('/v1internal:') ? { response: o, traceId: 't' } : o);
+        const usageMetadata = { promptTokenCount: 500, cachedContentTokenCount: 400, candidatesTokenCount: 9, thoughtsTokenCount: 1 };
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(`data: ${JSON.stringify(wrap({ candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] } }], modelVersion: 'gemini-x', usageMetadata }))}\r\n\r\n`);
       } else if (req.url === '/base/responses') {
         // Like the ChatGPT backend: usage arrives, then the stream lingers open.
         res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -180,6 +187,32 @@ test('lists unused skills by id only and records the saving', async () => {
   assert.equal(entry?.sentBytes, Buffer.byteLength(lastSeen.body));
 });
 
+test('Gemini CLI (API key and Code Assist): shell output compressed, launcher header kept from the upstream, usage recorded', async () => {
+  for (const [path, fixture, session] of [[GEMINI_API_KEY_PATH, GEMINI_API_KEY_BODY, '4242'], [CODE_ASSIST_PATH, CODE_ASSIST_BODY, CODE_ASSIST_BODY.request.session_id]] as const) {
+    const res = await fetch(`${proxyUrl}/fake${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-toonarrow-session': '4242', 'x-goog-api-key': 'k', 'user-agent': 'GeminiCLI-tui/0.72.0/gemini-x (darwin; arm64; terminal)' },
+      body: JSON.stringify(fixture),
+    });
+    await res.text();
+    assert.equal(lastSeen.url, `/base${path}`);
+    assert.equal(lastSeen.headers['x-toonarrow-session'], undefined, 'the launcher header stays on the proxy');
+    assert.equal(lastSeen.headers['x-goog-api-key'], 'k');
+    const forwarded = JSON.parse(lastSeen.body);
+    const contents = (forwarded.request ?? forwarded).contents;
+    assert.ok(contents[2].parts[0].functionResponse.response.output.includes('[toonarrow ls-long:'));
+    const entry = (await ledgerEntries()).reverse().find((e) => e.path === `/base${path.split('?')[0]}`);
+    assert.ok(entry);
+    assert.equal(entry.wire, 'gemini-generate');
+    assert.equal(entry.stream, true);
+    assert.equal(entry.sessionKey, session);
+    assert.equal(entry.model, 'gemini-x');
+    assert.equal(entry.client, 'GeminiCLI-tui/0.72.0/gemini-x');
+    assert.equal(entry.compression?.bashBlocks, 1);
+    assert.deepEqual(entry.usage, { input: 100, cacheRead: 400, cacheWrite: 0, output: 10, reasoning: 1 });
+  }
+});
+
 test('serves the dashboard page and its summary', async () => {
   const page = await fetch(`${proxyUrl}/_toonarrow/`);
   assert.equal(page.status, 200);
@@ -256,6 +289,7 @@ test('health endpoint announces the routes this build serves', async () => {
   const body = (await res.json()) as { ok: boolean; features: string[] };
   assert.equal(body.ok, true);
   assert.ok(body.features.includes('via'));
+  assert.ok(body.features.includes('gemini'));
 });
 
 test('toonarrow errors are tagged: route errors were never forwarded', async () => {
