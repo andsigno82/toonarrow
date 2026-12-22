@@ -64,7 +64,7 @@ sessions before routing any traffic through it.
 - **Shows what it saved.** A local dashboard and `toonarrow stats`, in tokens, per day, session, model and client,
   including what `Search` kept out of the context against a complete read (`[unchanged]` stubs, outlines);
   `toonarrow estimate` replays your local history offline.
-- **Names your sessions** (optional, macOS 27). With `toonarrow fm on`, the dashboard and
+- **Names your sessions** (optional: Apple silicon, macOS 27). With `toonarrow fm on`, the dashboard and
   `toonarrow stats --by session` show a title instead of a session id, written on your Mac by Apple's on-device
   model. See [Session titles](#session-titles-apple-foundation-models).
 
@@ -136,7 +136,7 @@ toonarrow on                  # back on for new sessions
 toonarrow stats --days 7      # tokens per model, session, client or day
 toonarrow dashboard           # open http://127.0.0.1:48700/_toonarrow/
 toonarrow skills --write      # keep descriptions only for the skills you use
-toonarrow fm on               # optional, macOS 27: session titles from Apple's on-device model
+toonarrow fm on               # optional, Apple silicon, macOS 27: session titles from Apple's on-device model
 ```
 
 Run a client explicitly through toonarrow, with options:
@@ -230,7 +230,7 @@ The dashboard and `toonarrow stats` show Kora Desktop and Kora CLI as separate c
 
 ### Session titles (Apple Foundation Models)
 
-Off by default. On macOS 27 or later with Apple Intelligence, `toonarrow fm on` (then restart the proxy with
+Off by default. On a Mac with Apple silicon, macOS 27 or later and Apple Intelligence, `toonarrow fm on` (then restart the proxy with
 `toonarrow install`) gives each new session a title, taken from the first thing you typed: as it is when short,
 otherwise written by the on-device model through Apple's `fm` command, in your language. Nothing is sent anywhere
 (toonarrow always asks for the `system` model) and no request is changed or delayed: the title is made after the
