@@ -123,8 +123,9 @@ const deny = (reason: string): string => JSON.stringify({ hookSpecificOutput: { 
  * and rewrites Bash commands that only read files (src/shell-read.ts) into `toonarrow search` with the same reads, so
  * the model gets Search's output in the same turn (the RTK pattern: allow + updatedInput). The rewritten command shares
  * its session state with the MCP server through CLAUDE_PID (src/session-share.ts): what it shows counts as read for
- * mcp__toonarrow__Edit. Without CLAUDE_PID, or when the shell would expand variables or `~` first, the command is
- * denied with the equivalent Search call instead; reads Search cannot serve run untouched.
+ * mcp__toonarrow__Edit. Without CLAUDE_PID, static reads are denied with the equivalent Search call; reads the
+ * shell would expand are denied asking for concrete arguments and a direct Search call; reads Search cannot serve
+ * run untouched.
  */
 export async function preToolUseHook(input: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
   if (!gateOn(env)) return '';
@@ -146,8 +147,11 @@ export async function preToolUseHook(input: string, env: NodeJS.ProcessEnv = pro
   if (tool === 'Bash') {
     const read = command ? shellRead(command, cwd) : undefined;
     if (!read || read.searches.some(searchSkips)) return '';
+    if (shellExpands(command)) return deny(
+      'toonarrow: this file-read command needs shell expansion, so it cannot be converted automatically to mcp__toonarrow__Search. Resolve variables, substitutions and ~ to concrete paths and search arguments, then call mcp__toonarrow__Search directly. Preserve the intent of pipeline filters; the hook does not translate them. Do not pass shell expressions as literal Search paths.',
+    );
     const session = env.CLAUDE_PID;
-    if (session && /^\d+$/.test(session) && !shellExpands(command)) {
+    if (session && /^\d+$/.test(session)) {
       // Approved without a prompt only for reads inside the working directory (Andrea's decision); the rest goes through
       // the normal permission check, as the original command would.
       const allow = await readsInside(read.searches, cwd);
@@ -171,7 +175,7 @@ export async function preToolUseHook(input: string, env: NodeJS.ProcessEnv = pro
  * this note, appended to the system prompt after it, settles the conflict for toonarrow sessions.
  */
 const CLAUDE_TOOLS_NOTE =
-  'This holds in every permission mode, auto mode included: it replaces any general advice to read or search files with cat, head, sed -n, grep or find through Bash. Read-only Bash commands of that kind are run as the equivalent Search call by a hook, or denied with that call when the shell would expand variables in them.';
+  'This holds in every permission mode, auto mode included: it replaces any general advice to read or search files with cat, head, sed -n, grep or find through Bash. Static read-only Bash commands of that kind are run as Search by a hook, or denied with a Search call when session sharing is unavailable. Commands needing shell expansion are denied: resolve concrete paths and search arguments, then use Search directly, preserving the intent of any pipeline filters.';
 
 /**
  * Claude Code SubagentStart hook, active like preToolUseHook: subagents do not get `--append-system-prompt-file`, so

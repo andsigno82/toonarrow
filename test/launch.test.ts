@@ -204,9 +204,43 @@ test('hook runs Bash file reads as toonarrow search (allow + updatedInput), keye
   assert.deepEqual(readdirSync(join(home, 'mcp-sessions')), ['claude-4242.jsonl'], 'state shared under the Claude Code pid');
 
   const denied = JSON.parse(await hook('cat "$F"'));
-  assert.equal(denied.hookSpecificOutput.permissionDecision, 'deny', 'the shell would expand it first: the agent gets the Search call');
+  assert.equal(denied.hookSpecificOutput.permissionDecision, 'deny', 'the shell would expand it first: resolve arguments before using Search');
+  assert.match(denied.hookSpecificOutput.permissionDecisionReason, /needs shell expansion/);
   const noPid = JSON.parse(await preToolUseHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'cat a.ts' }, cwd: dir }), { ...env, CLAUDE_PID: undefined }));
   assert.equal(noPid.hookSpecificOutput.permissionDecision, 'deny', 'no shared state without CLAUDE_PID: Edit would bounce');
+});
+
+test('hook denies Bash reads needing shell expansion with an actionable reason, not literal paths', async () => {
+  const commands = [
+    'L=/private/tmp/claude-501/s/848672532444/scratchpad/ios-xcb2.log; grep -nE "error|failed|Failed" $L | grep -v "^.*warning" | head -20',
+    'cat "$F"',
+    'cat ~/a.ts',
+    'cd $R && cat a.ts',
+  ];
+  for (const command of commands) {
+    for (const env of [
+      { TOONARROW_TOOLGATE: '1', TOONARROW_HOME: onHome, CLAUDE_PID: '4242' },
+      { TOONARROW_TOOLGATE: '1', TOONARROW_HOME: onHome },
+    ]) {
+      const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: '/repo' });
+      const first = await preToolUseHook(input, env);
+      assert.equal(await preToolUseHook(input, env), first, 'same input, same bytes');
+      const { hookSpecificOutput: out } = JSON.parse(first);
+      assert.equal(out.permissionDecision, 'deny', command);
+      for (const phrase of ['needs shell expansion', 'mcp__toonarrow__Search', 'concrete paths', 'pipeline filters']) {
+        assert.ok(out.permissionDecisionReason.includes(phrase), `${command}: missing "${phrase}"`);
+      }
+      for (const bad of ['Equivalent', '$L/**/*', '"patterns"']) {
+        assert.ok(!out.permissionDecisionReason.includes(bad), `${command}: must not contain "${bad}"`);
+      }
+      assert.equal(out.updatedInput, undefined, command);
+    }
+  }
+  assert.equal(
+    await preToolUseHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: commands[0] }, cwd: '/repo' }), {}),
+    '',
+    'inert outside toonarrow sessions',
+  );
 });
 
 test('the rewrite is approved without a prompt only when every file it reads is inside the working directory', async () => {
@@ -247,6 +281,7 @@ test('Claude Code instructions carry the file-tool rule with or without the shor
   assert.match(claudeInstructions(true), /^Response length[\s\S]*mcp__toonarrow__Search[\s\S]*auto mode/);
   assert.doesNotMatch(claudeInstructions(false), /Response length/);
   assert.match(claudeInstructions(false), /sed -n/);
+  assert.match(claudeInstructions(false), /Commands needing shell expansion are denied/);
 });
 
 test('SubagentStart hook: inert outside toonarrow sessions, otherwise the file-tool rule only, same bytes every call', () => {
