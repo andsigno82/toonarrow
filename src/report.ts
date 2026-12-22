@@ -20,6 +20,8 @@ export interface Totals {
 
 export interface SessionRow extends Totals {
   session: string;
+  /** Set when session titles are on (src/titles.ts). */
+  title?: string;
   client: string;
   models: string[];
   first: string;
@@ -97,7 +99,7 @@ export function clientLabel(client: string | undefined): string {
 }
 
 /** Aggregates ledger entries of the last `days` local days, today included. */
-export function summarize(entries: LedgerEntry[], days: number, now: Date = new Date(), sessionLimit = 50): Summary {
+export function summarize(entries: LedgerEntry[], days: number, now: Date = new Date(), sessionLimit = 50, titles?: ReadonlyMap<string, string>): Summary {
   const totals = zero();
   const daily = new Map<string, Totals>();
   for (let i = days - 1; i >= 0; i--) {
@@ -132,7 +134,10 @@ export function summarize(entries: LedgerEntry[], days: number, now: Date = new 
     totals,
     otherRequests,
     daily: [...daily].map(([day, t]) => ({ ...t, day })),
-    sessions: [...sessions.values()].sort((a, b) => b.last.localeCompare(a.last)).slice(0, sessionLimit),
+    sessions: [...sessions.values()]
+      .sort((a, b) => b.last.localeCompare(a.last))
+      .slice(0, sessionLimit)
+      .map((s) => (titles?.has(s.session) ? { ...s, title: titles.get(s.session)! } : s)),
     models: grouped(inRange, (e) => e.model ?? '?', 'model'),
     clients: grouped(inRange, (e) => clientLabel(e.client), 'client'),
   };

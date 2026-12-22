@@ -64,6 +64,7 @@ client (Claude Code / Codex / OpenCode / Kora / Gemini CLI)
 | `src/skill-usage.ts` | skill usage from local history (OpenCode database, Claude Code transcripts, Kora sessions), for `toonarrow skills` |
 | `src/estimate.ts` | `toonarrow estimate`: local history of each client rebuilt as its request bodies and passed to the proxy's rewrites, offline |
 | `src/ledger.ts`, `src/report.ts` | JSONL usage ledger; aggregation shared by `toonarrow stats` and the dashboard |
+| `src/fm.ts`, `src/titles.ts` | optional Apple on-device model (`fm`, `appleFm`) and the session titles it writes (see Session titles) |
 | `src/dashboard.ts` | local dashboard page served at `/_toonarrow/` |
 | `src/launch.ts`, `src/codex-config.ts` | client launchers (Gemini CLI: environment only), shims, the Claude Code and Codex `PreToolUse` hooks, the OpenCode shell rewrite; the `developer_instructions` a Codex run would use (TOML string reader) |
 | `src/opencode-plugin/` | OpenCode 2.x plugin loaded by `toonarrow opencode --toonarrow-tools`: passes each `shell` call and the agent's permission rules to `toonarrow hook opencode`, replaces the command when told to |
@@ -414,6 +415,30 @@ Verified end to end on codex-cli 0.172.0 (`codex exec -s workspace-write`, code 
 second shell read of the same view returns `[unchanged since your last read]`, and the MCP Search stubs a view the
 shell showed; with the log under `TOONARROW_HOME` the same run got `not_in_session` from Edit.
 
+## Session titles (Apple Foundation Models)
+
+Opt-in (`appleFm`, `toonarrow fm on|off`), macOS 27+. After a request has been sent (HTTP and Responses WebSocket),
+`Titler.observe` takes the first message the user typed from an agent turn (a request that offers tools, so the
+clients' own side calls are ignored), skipping what clients inject (system reminders, `AGENTS.md`, environment and
+session context, local commands, skill bodies, compaction summaries; a slash command is its name and arguments).
+Up to 60 characters it is its own title. Longer messages go to `/usr/bin/fm respond --model system`, one session at
+a time (queue of 20), in two steps: the language from a closed list (guided generation), then a 3-7 word title in that
+language, with the message delimited as data and permissive guardrails (Apple's mode for text-to-text
+transformations). A failure, a refusal, a one-word or over-long answer leaves the clipped message. Titles are
+appended to `~/.toonarrow/titles.jsonl`; the summary API and `stats --by session` add them to session rows.
+
+What the on-device model is deliberately not used for:
+
+- **Rewriting or summarizing context.** Rewrites must be deterministic, lossless where it matters and free of latency;
+  the model is none of these, and an OS update may change its answers.
+- **Answering the clients' side calls** (Claude Code titles and probes) instead of the provider: on 43 days of the
+  author's ledger every small Haiku call together cost about 0.04 $, against a wire-exact response to synthesize.
+- **Short descriptions for skills listed by name only:** they would add thousands of tokens to every request.
+
+Constraints: context window 4-8K tokens depending on the Mac's model variant, one model queue shared by every app of
+the Mac (hence never in the request path, 60 s timeout). Apple's `fm` terms forbid programmatic use except where
+expressly permitted; Apple presents `fm respond` as meant for scripts and automation (WWDC26 session 334).
+
 ## Provider quirks
 
 - ChatGPT backend (`chatgpt.com/backend-api/codex`): no `content-type` on responses, and Codex closes the connection
@@ -437,4 +462,5 @@ private JSONL file per session, deleted after 14 days without use, capped at 32 
 savings by result hash, one file per day, kept 14 days), `mcp-sessions/` (session state shared by the MCP server and
 `toonarrow search`, keyed by the Claude Code or launcher pid, kept 2 days; Codex sessions use a directory under
 `$TMPDIR` instead, deleted when the session ends), `capture/` (only with
-`capture` on), `logs/`, `bin/` (shims), `runtime.json`. Nothing leaves the machine except the proxied requests themselves: no account, no telemetry.
+`capture` on), `titles.jsonl` (only with `appleFm`: short titles derived from the first typed message), `logs/`,
+`bin/` (shims), `runtime.json`. Nothing leaves the machine except the proxied requests themselves: no account, no telemetry.

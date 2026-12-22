@@ -13,6 +13,7 @@ import { type ProxyErrorKind, proxyError } from './errors.ts';
 import { type McpSavingsIndex, countMcpSavings } from './mcp-savings.ts';
 import { rewriteRequest } from './rewrite.ts';
 import { summarize } from './report.ts';
+import type { Titles } from './titles.ts';
 import { createCollector } from './usage.ts';
 import type { CollectedUsage, UsageCollector } from './usage.ts';
 import { detectWire } from './wire.ts';
@@ -29,6 +30,8 @@ export interface ProxyOptions {
   memo?: SessionMemoStore;
   /** Savings recorded by the MCP Search tool; without it Search results are not counted. */
   mcpSavings?: McpSavingsIndex;
+  /** Session titles (`appleFm`): offered each inference request after it has been sent. */
+  titles?: Titles;
   /** Checked per request; while true, requests and responses pass unchanged and nothing is recorded. */
   isOff?: () => boolean;
   log?: (msg: string) => void;
@@ -116,7 +119,7 @@ export function createProxyServer(opts: ProxyOptions): http.Server {
     }
     if (url.pathname === '/_toonarrow/api/summary') {
       const days = Math.min(365, Math.max(1, Math.floor(Number(url.searchParams.get('days')) || 30)));
-      return sendJson(res, 200, summarize(await opts.ledger.read(days), days));
+      return sendJson(res, 200, summarize(await opts.ledger.read(days), days, undefined, undefined, opts.titles?.all()));
     }
     sendProxyError(res, 404, 'route', `unknown toonarrow path: ${url.pathname}`);
   }
@@ -272,6 +275,7 @@ export function createProxyServer(opts: ProxyOptions): http.Server {
     });
 
     upReq.end(body);
+    if (json) opts.titles?.observe(meta.sessionKey, json, wire);
   }
 
   const server = http.createServer((req, res) => {
@@ -283,7 +287,7 @@ export function createProxyServer(opts: ProxyOptions): http.Server {
   });
 
   // WebSocket upgrades: only the Responses API (Codex) is relayed; anything else is told to use HTTPS.
-  const socketContext = { config: opts.config, ledger: opts.ledger, memo: opts.memo, keepSkills, capture, isOff: opts.isOff, log };
+  const socketContext = { config: opts.config, ledger: opts.ledger, memo: opts.memo, keepSkills, capture, titles: opts.titles, isOff: opts.isOff, log };
   server.on('upgrade', (req: IncomingMessage, socket, head: Buffer) => {
     socket.on('error', (err) => log(`websocket client socket: ${err.message}`));
     const rawUrl = req.url ?? '/';

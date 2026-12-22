@@ -2,7 +2,9 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CAPTURE_DIR, CONFIG_PATH, HOME_DIR, LEDGER_DIR, LOG_DIR, MCP_SAVINGS_DIR, OFF_FILE, RUNTIME_PATH, SESSIONS_DIR, initConfig, isOff, loadConfig, setCompressConfig } from './config.ts';
+import { CAPTURE_DIR, CONFIG_PATH, HOME_DIR, LEDGER_DIR, LOG_DIR, MCP_SAVINGS_DIR, OFF_FILE, RUNTIME_PATH, SESSIONS_DIR, TITLES_PATH, initConfig, isOff, loadConfig, setAppleFm, setCompressConfig } from './config.ts';
+import { fmRespond, fmUnavailable } from './fm.ts';
+import { TitleStore, Titler } from './titles.ts';
 import { McpSavingsIndex } from './mcp-savings.ts';
 import type { Config } from './config.ts';
 import { Ledger, dayStamp } from './ledger.ts';
@@ -19,14 +21,16 @@ const baseUrl = (c: Config): string => `http://${c.host}:${c.port}`;
 
 function serve(): void {
   const config = loadConfig();
+  const log = (m: string): void => console.error(`[toonarrow] ${m}`);
   const server = createProxyServer({
     config,
+    titles: config.appleFm ? new Titler(new TitleStore(TITLES_PATH), (r) => fmRespond(r), log) : undefined,
     ledger: new Ledger(LEDGER_DIR),
     captureDir: CAPTURE_DIR,
     memo: new SessionMemoStore(SESSIONS_DIR),
     mcpSavings: new McpSavingsIndex(MCP_SAVINGS_DIR),
     isOff: () => isOff(),
-    log: (m) => console.error(`[toonarrow] ${m}`),
+    log,
   });
   server.listen(config.port, config.host, () => {
     writeFileSync(RUNTIME_PATH, JSON.stringify({ host: config.host, port: config.port, pid: process.pid, version: VERSION, startedAt: new Date().toISOString() }) + '\n');
@@ -61,11 +65,13 @@ async function stats(args: string[]): Promise<void> {
   const days = Number(flag(args, '--days') ?? 1);
   const by = (flag(args, '--by') ?? 'model') as GroupBy;
   const entries = await new Ledger(LEDGER_DIR).read(days);
+  const titles = by === 'session' && loadConfig().appleFm ? new TitleStore(TITLES_PATH).all() : undefined;
   const fmt = (n: number): string => n.toLocaleString('en-US');
   const table = grouped(entries.filter(isInference), (e) => groupKey(e, by), by).map((r) => {
     const prompt = r.input + r.cacheRead + r.cacheWrite;
     return {
       [by]: r[by],
+      ...(titles ? { title: titles.get(String(r[by])) ?? '' } : {}),
       requests: r.requests,
       errors: r.errors,
       input: fmt(r.input),
@@ -93,6 +99,19 @@ async function skills(args: string[]): Promise<void> {
   if (!args.includes('--write')) return console.log('dry run: pass --write to save compress.keepSkills and enable compress.skills');
   setCompressConfig({ skills: true, keepSkills: keep });
   console.log(`saved to ${CONFIG_PATH}; restart the proxy to apply`);
+}
+
+/** `toonarrow fm [on|off]`: the optional Apple on-device model, used for session titles. */
+async function appleFm(action: string | undefined): Promise<void> {
+  if (action !== undefined && action !== 'on' && action !== 'off') throw new Error('usage: toonarrow fm [on|off]');
+  const reason = action === 'off' ? undefined : await fmUnavailable();
+  if (action === undefined) {
+    console.log(`apple fm: ${loadConfig().appleFm ? 'on' : 'off'} (${reason ? `unavailable: ${reason}` : 'on-device model available'})`);
+    return;
+  }
+  if (reason) throw new Error(`Apple Foundation Models unavailable: ${reason}`);
+  setAppleFm(action === 'on');
+  console.log(`saved to ${CONFIG_PATH}; restart the proxy to apply: "toonarrow install" (cuts the responses in progress)`);
 }
 
 function flag(args: string[], name: string): string | undefined {
@@ -166,6 +185,7 @@ usage:
   toonarrow install | uninstall           background service (launchd on macOS, systemd --user on Linux), ~/.local/bin/toonarrow wrapper, client shims (claude, codex, opencode, kora, gemini)
   toonarrow env <claude|codex|opencode|kora|gemini>
   toonarrow skills [--min N] [--write]    rank skills by use (OpenCode, Claude Code, Kora); --write keeps descriptions only for those
+  toonarrow fm [on|off]                   optional, macOS 27: session titles in the dashboard and stats from Apple's on-device model
   toonarrow estimate [--days N]           what toonarrow would save on your local Claude Code, Codex, OpenCode and Kora history (default 30 days)
   toonarrow mcp                           MCP stdio server with the Search and Edit tools
   toonarrow search [--session PID] JSON   run Search calls (a call or a list) as the MCP tool does; what the client hooks run for shell file reads
@@ -231,6 +251,8 @@ async function main(argv: string[]): Promise<void> {
     }
     case 'skills':
       return skills(args);
+    case 'fm':
+      return appleFm(args[0]);
     case 'mcp': {
       // Loaded lazily: the proxy daemon never needs the MCP SDK or tree-sitter. --claude-session: the server of a
       // `toonarrow claude` session shares its state with the `toonarrow search` runs of its Claude Code process (the

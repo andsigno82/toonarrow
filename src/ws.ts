@@ -8,6 +8,7 @@ import type { Ledger, LedgerEntry } from './ledger.ts';
 import { bodyShape, redactHeaders, requestMeta } from './meta.ts';
 import { rewriteRequest } from './rewrite.ts';
 import type { SessionMemoStore } from './session-memo.ts';
+import type { Titles } from './titles.ts';
 import { normalizeResponses, streamErrorOf } from './usage.ts';
 
 /**
@@ -25,6 +26,7 @@ export interface SocketContext {
   memo?: SessionMemoStore;
   keepSkills: ReadonlySet<string>;
   capture(entry: Record<string, unknown>): Promise<void>;
+  titles?: Titles;
   /** Checked per `response.create`; while true the message is relayed unchanged and the turn is not recorded. */
   isOff?: () => boolean;
   log(msg: string): void;
@@ -151,6 +153,7 @@ function relay(ctx: SocketContext, req: IncomingMessage, client: WebSocket, up: 
     const { compression, skills, changed } = rewriteRequest(json, wire, ctx.config.compress, ctx.keepSkills, memo, state);
     const sent = changed ? JSON.stringify(json) : raw!;
     up.send(sent);
+    ctx.titles?.observe(meta.sessionKey, json, wire);
 
     const entry: LedgerEntry = {
       ts: new Date().toISOString(),

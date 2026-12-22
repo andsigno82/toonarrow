@@ -78,6 +78,11 @@ test('errors count HTTP failures, transport errors and stream error events', () 
   assert.equal(s.totals.errors, 3);
 });
 
+test('summarize carries the session title when there is one', () => {
+  const s = summarize([entry({ sessionKey: 'a' }), entry({ sessionKey: 'b' })], 1, new Date('2026-10-29T15:00:00'), 50, new Map([['a', 'Login rotto']]));
+  assert.deepEqual(s.sessions.map((r) => [r.session, r.title]).sort(), [['a', 'Login rotto'], ['b', undefined]]);
+});
+
 test('clientLabel', () => {
   assert.equal(clientLabel('codex_cli_rs/0.160.1 (Mac OS 27.2.0; arm64)'), 'codex_cli_rs 0.160.1');
   assert.equal(clientLabel(undefined), '?');

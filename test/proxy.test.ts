@@ -10,6 +10,7 @@ import type { Config } from '../src/config.ts';
 import { Ledger } from '../src/ledger.ts';
 import type { LedgerEntry } from '../src/ledger.ts';
 import { createProxyServer, resolveTarget } from '../src/proxy.ts';
+import { TitleStore, Titler } from '../src/titles.ts';
 import { CODE_ASSIST_BODY, CODE_ASSIST_PATH, GEMINI_API_KEY_BODY, GEMINI_API_KEY_PATH } from './fixtures/gemini-cli.ts';
 
 const ANTHROPIC_SSE =
@@ -223,6 +224,26 @@ test('serves the dashboard page and its summary', async () => {
   assert.equal(summary.days, 7);
   assert.equal(summary.daily.length, 7);
   assert.ok(summary.totals.requests > 0);
+});
+
+test('session titles: made in the background from the request, shown in the summary, the request untouched', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'toonarrow-titled-'));
+  const titles = new Titler(new TitleStore(join(dir, 'titles.jsonl')), async () => assert.fail('a short message needs no model'));
+  const config: Config = { ...DEFAULT_CONFIG, upstreams: { fake: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/base` } };
+  const titled = createProxyServer({ config, ledger: new Ledger(dir), titles });
+  const url = `http://127.0.0.1:${await listen(titled)}`;
+  try {
+    const body = JSON.stringify({ model: 'claude-x', stream: true, tools: [{ name: 'Bash' }], messages: [{ role: 'user', content: 'sistema il login' }] });
+    await (await fetch(`${url}/fake/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-claude-code-session-id': 'titled-1' }, body })).text();
+    assert.equal(lastSeen.body, body);
+    await titles.idle();
+    await new Promise((r) => setTimeout(r, 50));
+    const summary = (await (await fetch(`${url}/_toonarrow/api/summary?days=1`)).json()) as { sessions: Array<{ session: string; title?: string }> };
+    assert.deepEqual(summary.sessions.map((r) => [r.session, r.title]), [['titled-1', 'sistema il login']]);
+  } finally {
+    titled.closeAllConnections();
+    titled.close();
+  }
 });
 
 test('/_via/ forwards to the target carried in the path (Kora CLI)', async () => {

@@ -199,6 +199,7 @@ const prompt = (t) => t.input + t.cacheRead + t.cacheWrite;
 const hit = (t) => (prompt(t) ? pf.format(t.cacheRead / prompt(t)) : '-');
 const dayLabel = (d) => new Date(d + 'T12:00:00').toLocaleDateString(locale, { day: 'numeric', month: 'short' });
 const when = (ts) => new Date(ts).toLocaleString(locale, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+const short = (text, max) => (text.length > max ? text.slice(0, max - 2) + '…' : text);
 
 function el(tag, attrs, text) {
   const node = tag.startsWith('svg:') ? document.createElementNS(SVG, tag.slice(4)) : document.createElement(tag);
@@ -255,7 +256,11 @@ function table(node, head, rows) {
   const body = node.appendChild(el('tbody'));
   for (const cells of rows) {
     const tr = body.appendChild(el('tr'));
-    cells.forEach((c, i) => tr.append(el('td', head[i][1] ? { class: head[i][1] } : {}, c)));
+    cells.forEach((c, i) => {
+      // A cell is its text, or { text, hint } with a hover hint.
+      const cell = typeof c === 'object' ? c : { text: c };
+      tr.append(el('td', { ...(head[i][1] ? { class: head[i][1] } : {}), ...(cell.hint ? { title: cell.hint } : {}) }, cell.text));
+    });
   }
 }
 
@@ -285,7 +290,7 @@ function render(s) {
   legend(document.getElementById('legend-saved'), SAVED);
   legend(document.getElementById('legend-usage'), USAGE);
   table(document.getElementById('t-sessions'), [[msg.session, 'left'], [msg.client, 'left'], [msg.models, 'left multi'], [msg.lastActivity, 'left'], ...totalsHead()],
-    s.sessions.slice(0, 20).map((r) => [r.session.length > 16 ? r.session.slice(0, 14) + '…' : r.session, r.client, r.models.join(', '), when(r.last), ...totalsCells(r)]));
+    s.sessions.slice(0, 20).map((r) => [r.title ? { text: short(r.title, 28), hint: r.title + ' · ' + r.session } : short(r.session, 16), r.client, r.models.join(', '), when(r.last), ...totalsCells(r)]));
   table(document.getElementById('t-models'), [[msg.model, 'left'], ...totalsHead()], s.models.map((r) => [r.model === '?' ? msg.noModel : r.model, ...totalsCells(r)]));
   table(document.getElementById('t-clients'), [[msg.client, 'left'], ...totalsHead()], s.clients.map((r) => [r.client, ...totalsCells(r)]));
 }
