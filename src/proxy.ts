@@ -19,7 +19,7 @@ import type { CollectedUsage, UsageCollector } from './usage.ts';
 import { detectWire } from './wire.ts';
 import { refuseUpgrade, relayResponsesSocket } from './ws.ts';
 
-export const VERSION = '0.4.1';
+export const VERSION = '0.5.0';
 
 export interface ProxyOptions {
   config: Config;
